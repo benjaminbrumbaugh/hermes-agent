@@ -26,9 +26,10 @@ from __future__ import annotations
 
 import argparse
 import base64
-import concurrent.futures as futures
+from concurrent import futures
 import hashlib
 import json
+import logging
 import math
 import os
 import random
@@ -51,7 +52,7 @@ if str(HERE) not in sys.path:
 
 # Keep credential lookup and endpoint selection aligned with the existing eval
 # runner.  This imports the text-only transport constants, not production code.
-from runner import OPENROUTER, _api_key  # noqa: E402
+from runner import OPENROUTER, _api_key
 
 
 CURRENT_CANDIDATE = "current"
@@ -628,6 +629,7 @@ def _grade_matches(
             verdict = grader.grade(match, fixture, left, right)
             return {"match": match.as_json(), "result": verdict}
         except Exception as exc:  # Evidence must show the failed comparison.
+            logging.getLogger(__name__).exception("Session brief grading failed for %s", match.match_id)
             return {"match": match.as_json(), "result": {"status": "error", "error": repr(exc)}}
 
     with futures.ThreadPoolExecutor(max_workers=max(1, concurrency)) as pool:

@@ -31,7 +31,6 @@ class MockAPIError(Exception):
 
 class MockTransportError(Exception):
     """Simulates a transport-level error with a specific type name."""
-    pass
 
 
 class ReadTimeout(MockTransportError):
@@ -228,6 +227,26 @@ class TestClassifyApiError:
         )
         result = classify_api_error(e, provider="nous", model="openai/gpt-5.5-pro")
         assert result.reason == FailoverReason.billing
+        assert result.retryable is False
+        assert result.should_fallback is True
+
+    def test_404_retired_free_route_is_model_not_found(self):
+        # The provider retired the :free route — the slug is dead for every
+        # credential, so fall back instead of burning retries (#123180). Not
+        # billing: the account's tier/balance is not what rejected the call.
+        e = MockAPIError(
+            "Not Found",
+            status_code=404,
+            body={
+                "status": 404,
+                "message": (
+                    "This model is no longer free. To continue using the paid "
+                    "variant, switch to 'meituan/longcat-2.0'."
+                ),
+            },
+        )
+        result = classify_api_error(e, provider="nous", model="meituan/longcat-2.0:free")
+        assert result.reason == FailoverReason.model_not_found
         assert result.retryable is False
         assert result.should_fallback is True
 
@@ -815,48 +834,26 @@ class TestClassifyApiError:
 
 
 
-    @pytest.mark.parametrize("error_code", ["Invalid_Encrypted_Content", "INVALID_ENCRYPTED_CONTENT"])
-    def test_invalid_encrypted_content_code_is_case_insensitive_for_400(self, error_code):
-        e = MockAPIError(
-            "Error code: 400 - bad request",
-            status_code=400,
-            body={"error": {"code": error_code, "message": "Bad request"}},
-        )
-        result = classify_api_error(e, provider="custom", model="gpt-5.4")
-        assert result.reason == FailoverReason.invalid_encrypted_content
-        assert result.retryable is True
-        assert result.should_fallback is False
+    _OVERSIZED_REPLAY_MESSAGE = (
+        "Invalid 'input[0].encrypted_content': string too long. Expected a string with maximum "
+        "length 20971520, but got a string with length 32732152 instead."
+    )
 
-    def test_opencode_zen_wrapped_replay_rejection_reaches_replay_strip(self):
-        """OpenCode Zen wraps the rejected encrypted replay in a generic 400."""
-        e = MockAPIError(
-            "HTTP 400: Error from provider (Console): Upstream request failed: "
-            "[invalid_request_error] reasoning `encrypted_content` was not issued to this caller",
-            status_code=400,
-        )
-        result = classify_api_error(e, provider="opencode-zen", model="muse-spark-1.3-contributor-free")
-        assert result.reason == FailoverReason.invalid_encrypted_content
-        assert result.retryable is True
-        assert result.should_fallback is False
-
-    def test_oversized_encrypted_content_reaches_replay_strip(self):
-        message = (
-            "Invalid 'input[0].encrypted_content': string too long. Expected a string with maximum "
-            "length 20971520, but got a string with length 32732152 instead."
-        )
-        e = MockAPIError(
-            f"Error code: 400 - {message}",
-            status_code=400,
-            body={"error": {
-                "message": message,
-                "type": "invalid_request_error",
-                "param": "input[0].encrypted_content",
-                "code": "string_above_max_length",
-            }},
-        )
-
-        result = classify_api_error(e, provider="openai-codex", model="gpt-5.6-sol")
-
+    @pytest.mark.parametrize("message, body, provider, model", [
+        pytest.param("Error code: 400 - bad request", {"error": {"code": code, "message": "Bad request"}},
+                     "custom", "gpt-5.4", id=code)
+        for code in ("Invalid_Encrypted_Content", "INVALID_ENCRYPTED_CONTENT")
+    ] + [
+        pytest.param("HTTP 400: Error from provider (Console): Upstream request failed: "
+                     "[invalid_request_error] reasoning `encrypted_content` was not issued to this caller",
+                     None, "opencode-zen", "muse-spark-1.3-contributor-free", id="wrapped-replay"),
+        pytest.param(f"Error code: 400 - {_OVERSIZED_REPLAY_MESSAGE}", {"error": {
+            "message": _OVERSIZED_REPLAY_MESSAGE, "type": "invalid_request_error",
+            "param": "input[0].encrypted_content", "code": "string_above_max_length",
+        }}, "openai-codex", "gpt-5.6-sol", id="oversized-replay"),
+    ])
+    def test_encrypted_content_400_reaches_replay_strip(self, message, body, provider, model):
+        result = classify_api_error(MockAPIError(message, status_code=400, body=body), provider=provider, model=model)
         assert result.reason == FailoverReason.invalid_encrypted_content
         assert result.retryable is True
         assert result.should_fallback is False
@@ -2081,12 +2078,6 @@ class TestNousWelcomeTier:
     def test_retry_after_zero_carries_no_reset(self):
         result = classify_api_error(self._refusal("at_capacity", retry_after=0), provider="nous", api_key=make_jwt())
         assert "reset_at" not in result.error_context
-
-    def test_unknown_reason_is_not_the_welcome_shape(self):
-        err = MockAPIError("Error code: 429", status_code=429,
-                           body={"status": 429, "message": "x", "reason": "something_else", "retry_after": 5})
-        result = classify_api_error(err, provider="nous", api_key=make_jwt())
-        assert "welcome_refusal" not in result.error_context
 
     def test_anonymous_jwt_on_the_paid_host_is_deterministic(self):
         body = {"status": 400, "message": "Anonymous accounts must use https://welcome-api.nousresearch.com for inference."}

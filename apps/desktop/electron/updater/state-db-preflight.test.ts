@@ -10,19 +10,6 @@ import { test } from 'vitest'
 
 import { preflightStateDb, stateDbPreflightTimeoutMs } from './state-db-preflight'
 
-test('the snapshot deadline grows with the database instead of a flat cap that kills large copies', (): void => {
-  const floor: number = stateDbPreflightTimeoutMs(0)
-  const gb = 1024 ** 3
-
-  assert.equal(stateDbPreflightTimeoutMs(0), floor)
-  assert.ok(stateDbPreflightTimeoutMs(50 * 1024 * 1024) >= floor)
-  // A 12.7 GB state.db took ~35 s to snapshot on a laptop and was cancelled at 30 s (ETIMEDOUT);
-  // its deadline must leave real headroom past what the copy needs.
-  assert.ok(stateDbPreflightTimeoutMs(12.7 * gb) > 90_000)
-  assert.ok(stateDbPreflightTimeoutMs(12.7 * gb) > stateDbPreflightTimeoutMs(1 * gb))
-  assert.equal(stateDbPreflightTimeoutMs(10_000 * gb), stateDbPreflightTimeoutMs(1_000 * gb))
-})
-
 test('the desktop preflight publishes committed WAL rows before its caller can stop the backend', async (): Promise<void> => {
   const home: string = fs.mkdtempSync(path.join(os.tmpdir(), 'desktop-db-'))
   const python: string = process.env.HERMES_PYTHON || 'python3'
@@ -58,7 +45,7 @@ c.close()
 
   try {
     await once(child.stdout!, 'data')
-    preflightStateDb({
+    await preflightStateDb({
       python,
       script,
       home,
@@ -100,7 +87,7 @@ with sqlite3.connect(sys.argv[1]) as c:
   }
 })
 
-test('a managed installation runs the snapshot through the installation launcher', (): void => {
+test('a managed installation runs the snapshot through the installation launcher', async (): Promise<void> => {
   const home: string = fs.mkdtempSync(path.join(os.tmpdir(), 'managed-preflight-'))
   const shims: string = fs.mkdtempSync(path.join(os.tmpdir(), 'launcher-shim-'))
   const python: string = process.env.HERMES_PYTHON || 'python3'
@@ -138,7 +125,7 @@ test('a managed installation runs the snapshot through the installation launcher
 
     assert.equal(created.status, 0, created.stderr)
 
-    preflightStateDb({
+    await preflightStateDb({
       python: null,
       launcher: shim,
       script,
@@ -156,13 +143,13 @@ test('a managed installation runs the snapshot through the installation launcher
   }
 })
 
-test('an older selected checkout without the snapshot helper refuses before backend stop', (): void => {
+test('an older selected checkout without the snapshot helper refuses before backend stop', async (): Promise<void> => {
   const oldRoot: string = fs.mkdtempSync(path.join(os.tmpdir(), 'old-preflight-'))
   let stopped = false
 
   try {
-    assert.throws((): void => {
-      preflightStateDb({
+    await assert.rejects(async (): Promise<void> => {
+      await preflightStateDb({
         python: process.env.HERMES_PYTHON || 'python3',
         script: path.join(oldRoot, 'hermes_cli', 'backup_sqlite.py'),
         home: oldRoot,
@@ -173,5 +160,53 @@ test('an older selected checkout without the snapshot helper refuses before back
     assert.equal(stopped, false)
   } finally {
     fs.rmSync(oldRoot, { recursive: true, force: true })
+  }
+})
+
+test('the deadline grows with the main database and WAL, but stays bounded', (): void => {
+  const home: string = fs.mkdtempSync(path.join(os.tmpdir(), 'preflight-budget-'))
+
+  try {
+    const floor = stateDbPreflightTimeoutMs(home)
+
+    for (const name of ['state.db', 'state.db-wal']) {
+      fs.writeFileSync(path.join(home, name), '')
+      fs.truncateSync(path.join(home, name), 2 * 1024 ** 3)
+    }
+
+    const withWal = stateDbPreflightTimeoutMs(home)
+    fs.unlinkSync(path.join(home, 'state.db-wal'))
+    const withoutWal = stateDbPreflightTimeoutMs(home)
+    assert.ok(floor >= 5 * 60_000)
+    assert.ok(withWal > withoutWal && withoutWal > floor)
+    fs.truncateSync(path.join(home, 'state.db'), 100 * 1024 ** 3)
+    assert.ok(stateDbPreflightTimeoutMs(home) <= 30 * 60_000)
+  } finally {
+    fs.rmSync(home, { recursive: true, force: true })
+  }
+})
+
+test('the event loop stays available while a real snapshot process is running', async (): Promise<void> => {
+  const home: string = fs.mkdtempSync(path.join(os.tmpdir(), 'preflight-responsive-'))
+  const script = path.join(home, 'snapshot.py')
+  fs.writeFileSync(
+    script,
+    `import pathlib, sys, time
+home = pathlib.Path(sys.argv[1])
+deadline = time.monotonic() + 3
+while not (home / 'release').exists():
+    if time.monotonic() > deadline:
+        raise RuntimeError('parent event loop was blocked')
+    time.sleep(0.01)
+print('snapshot finished')
+`
+  )
+  const timer = setTimeout(() => fs.writeFileSync(path.join(home, 'release'), ''), 100)
+
+  try {
+    await preflightStateDb({ python: process.env.HERMES_PYTHON || 'python3', script, home, log: (): void => {} })
+  } finally {
+    clearTimeout(timer)
+    fs.rmSync(home, { recursive: true, force: true })
   }
 })

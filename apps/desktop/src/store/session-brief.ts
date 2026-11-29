@@ -5,7 +5,7 @@ import { stableRecord } from '@/lib/stable-array'
 
 import { activeGateway } from './gateway'
 import { $sessions, lineageAliases } from './session'
-import { $focusedStoredSessionId } from './session-states'
+import { $focusedStoredSessionId } from './session-focus'
 
 /**
  * Backend-authoritative session brief (goal / status / completed / blockers),

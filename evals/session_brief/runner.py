@@ -31,6 +31,7 @@ import argparse
 import concurrent.futures as cf
 import hashlib
 import json
+import logging
 import os
 import sys
 import threading
@@ -44,7 +45,7 @@ from typing import Any, Callable, Dict, Iterable, List, Optional
 REPO = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(REPO))
 
-from agent import session_brief as sb  # noqa: E402
+from agent import session_brief as sb
 
 HERE = Path(__file__).resolve().parent
 VARIANTS = HERE / "variants"
@@ -52,6 +53,7 @@ DEFAULT_MODEL = "stealth/space-bunny-alpha"
 OPENROUTER = "https://openrouter.ai/api/v1/chat/completions"
 GRADER_MAX_TOKENS = 1800
 _print_lock = threading.Lock()
+logger = logging.getLogger(__name__)
 
 # Archived Lane B prompts and sidecars describe v1, not the production task contract.
 # Keep their declared comparison base explicit while baseline follows production.
@@ -69,9 +71,9 @@ class VariantSpec:
 
     name: str
     system_prompt: str
-    response_format: Dict[str, Any]
-    normalize: Callable[..., Dict[str, Any]]
-    schema_delta: Dict[str, Any]
+    response_format: dict[str, Any]
+    normalize: Callable[..., dict[str, Any]]
+    schema_delta: dict[str, Any]
     fingerprint: str
 
 
@@ -88,10 +90,10 @@ def _api_key() -> str:
     raise SystemExit("OPENROUTER_API_KEY not found")
 
 
-def chat(messages: List[Dict[str, str]], *, model: str, max_tokens: int, response_format: Optional[dict] = None,
-         retries: int = 4) -> Dict[str, Any]:
+def chat(messages: list[dict[str, str]], *, model: str, max_tokens: int, response_format: Optional[dict] = None,
+         retries: int = 4) -> dict[str, Any]:
     """One chat completion; returns {content, usage, latency_s}. 200-with-error bodies count as failures."""
-    body: Dict[str, Any] = {"model": model, "messages": messages, "max_tokens": max_tokens, "reasoning": {"effort": "low"}}
+    body: dict[str, Any] = {"model": model, "messages": messages, "max_tokens": max_tokens, "reasoning": {"effort": "low"}}
     if response_format:
         body["response_format"] = response_format
     data = json.dumps(body).encode()
@@ -114,7 +116,7 @@ def chat(messages: List[Dict[str, str]], *, model: str, max_tokens: int, respons
                 "usage": payload.get("usage") or {},
                 "latency_s": round(time.monotonic() - started, 2),
             }
-        except (urllib.error.URLError, urllib.error.HTTPError, RuntimeError, KeyError, json.JSONDecodeError, TimeoutError) as exc:
+        except (urllib.error.URLError, urllib.error.HTTPError, RuntimeError, KeyError, json.JSONDecodeError, TimeoutError):
             if attempt == retries:
                 raise
             time.sleep(delay)
@@ -129,14 +131,14 @@ def _stable_fingerprint(*parts: Any) -> str:
     return hashlib.sha256(payload.encode("utf-8")).hexdigest()[:16]
 
 
-def _string_list(value: Any, cap: int) -> List[str]:
+def _string_list(value: Any, cap: int) -> list[str]:
     if not isinstance(value, list):
         return []
     return [str(item).strip() for item in value if isinstance(item, (str, int, float)) and str(item).strip()][:cap]
 
 
-def _normalize_variant(parsed: Dict[str, Any], *, message_count: int,
-                       field_map: Dict[str, Optional[str]]) -> Dict[str, Any]:
+def _normalize_variant(parsed: dict[str, Any], *, message_count: int,
+                       field_map: dict[str, Optional[str]]) -> dict[str, Any]:
     """Project a native variant response into the stable renderer-facing eval view."""
     goal_source = field_map.get("goal", "goal")
     status_source = field_map.get("status", "status")
@@ -160,7 +162,7 @@ def _normalize_variant(parsed: Dict[str, Any], *, message_count: int,
     }
 
 
-def _load_schema_sidecar(name: str) -> tuple[Dict[str, Any], Dict[str, Any], Dict[str, Optional[str]]]:
+def _load_schema_sidecar(name: str) -> tuple[dict[str, Any], dict[str, Any], dict[str, Optional[str]]]:
     path = VARIANTS / f"{name}.schema.json"
     if not path.exists():
         response_format = {"type": "json_schema", "json_schema": {
@@ -203,7 +205,7 @@ def _load_schema_sidecar(name: str) -> tuple[Dict[str, Any], Dict[str, Any], Dic
     mapping = payload.get("normalization") or {}
     if not isinstance(mapping, dict):
         raise SystemExit(f"schema sidecar {path} normalization must be an object")
-    field_map: Dict[str, Optional[str]] = {}
+    field_map: dict[str, Optional[str]] = {}
     for field in _CANONICAL_FIELDS:
         source = mapping.get(field, field)
         if source is not None and source not in properties:
@@ -232,7 +234,7 @@ def load_variant_spec(name: str) -> VariantSpec:
     system_prompt = prompt_path.read_text(encoding="utf-8").strip()
     response_format, schema_delta, field_map = _load_schema_sidecar(name)
 
-    def normalize(parsed: Dict[str, Any], message_count: int) -> Dict[str, Any]:
+    def normalize(parsed: dict[str, Any], message_count: int) -> dict[str, Any]:
         brief = _normalize_variant(parsed, message_count=message_count, field_map=field_map)
         brief["_variant_fields"] = dict(parsed)
         return brief
@@ -250,8 +252,8 @@ def _descriptor_fingerprint(specs: Iterable[VariantSpec]) -> str:
     return _stable_fingerprint([(spec.name, spec.fingerprint) for spec in specs])
 
 
-def _generate_one(previous: Optional[Dict[str, Any]], delta: List[Dict[str, Any]], *, spec: VariantSpec,
-                  model: str, message_count: int) -> Optional[Dict[str, Any]]:
+def _generate_one(previous: Optional[dict[str, Any]], delta: list[dict[str, Any]], *, spec: VariantSpec,
+                  model: str, message_count: int) -> Optional[dict[str, Any]]:
     delta_text = sb._render_brief_input(delta)
     if not delta_text.strip():
         return None
@@ -276,7 +278,7 @@ def _generate_one(previous: Optional[Dict[str, Any]], delta: List[Dict[str, Any]
     return brief
 
 
-def _turn_boundaries(messages: List[Dict[str, Any]]) -> List[int]:
+def _turn_boundaries(messages: list[dict[str, Any]]) -> list[int]:
     """Index just past each completed assistant turn (the finalizer's hook point)."""
     bounds = []
     for i, msg in enumerate(messages):
@@ -287,8 +289,8 @@ def _turn_boundaries(messages: List[Dict[str, Any]]) -> List[int]:
     return bounds
 
 
-def generate_fixture(fixture: Dict[str, Any], spec: VariantSpec, model: str, out_dir: Path,
-                     snapshots: int) -> Dict[str, Any]:
+def generate_fixture(fixture: dict[str, Any], spec: VariantSpec, model: str, out_dir: Path,
+                     snapshots: int) -> dict[str, Any]:
     variant = spec.name
     out_path = out_dir / variant / f"{fixture['fixture_id']}.json"
     if out_path.exists():
@@ -304,9 +306,9 @@ def generate_fixture(fixture: Dict[str, Any], spec: VariantSpec, model: str, out
         picked = sorted({bounds[int(i * step)] for i in range(snapshots)} | {bounds[-1]})
     else:
         picked = bounds
-    previous: Optional[Dict[str, Any]] = None
+    previous: Optional[dict[str, Any]] = None
     seen = 0
-    record: Dict[str, Any] = {
+    record: dict[str, Any] = {
         "fixture_id": fixture["fixture_id"], "variant": variant, "model": model,
         "descriptor_fingerprint": spec.fingerprint, "snapshots": [],
     }
@@ -343,8 +345,8 @@ def _grader_prompt(rubric: str) -> str:
     )
 
 
-def grade_snapshot(fixture: Dict[str, Any], record: Dict[str, Any], snap: Dict[str, Any], rubric: str, model: str,
-                   transcript_chars: int) -> Dict[str, Any]:
+def grade_snapshot(fixture: dict[str, Any], record: dict[str, Any], snap: dict[str, Any], rubric: str, model: str,
+                   transcript_chars: int) -> dict[str, Any]:
     brief = snap["brief"]
     base = {"fixture_id": fixture["fixture_id"], "variant": record["variant"], "message_count": snap["message_count"]}
     if not brief or "_error" in (brief or {}):
@@ -373,7 +375,7 @@ def grade_snapshot(fixture: Dict[str, Any], record: Dict[str, Any], snap: Dict[s
 
 # --------------------------------------------------------------------------- commands
 
-def _load_corpus(corpus: Path, limit: Optional[int]) -> List[Dict[str, Any]]:
+def _load_corpus(corpus: Path, limit: Optional[int]) -> list[dict[str, Any]]:
     index = json.loads((corpus / "index.json").read_text(encoding="utf-8"))
     fixtures = []
     for entry in index[: limit or None]:
@@ -381,9 +383,9 @@ def _load_corpus(corpus: Path, limit: Optional[int]) -> List[Dict[str, Any]]:
     return fixtures
 
 
-def _run(jobs: Iterable, fn, concurrency: int, label: str) -> List[Any]:
+def _run(jobs: Iterable, fn, concurrency: int, label: str) -> list[Any]:
     jobs = list(jobs)
-    results: List[Any] = []
+    results: list[Any] = []
     done = 0
     with cf.ThreadPoolExecutor(max_workers=concurrency) as pool:
         futures = [pool.submit(fn, *job) for job in jobs]
@@ -392,6 +394,7 @@ def _run(jobs: Iterable, fn, concurrency: int, label: str) -> List[Any]:
             try:
                 results.append(fut.result())
             except Exception as exc:  # one failed job must not sink the run
+                logger.exception("Session brief %s job failed", label)
                 results.append({"error": repr(exc)})
             if done % 10 == 0 or done == len(jobs):
                 with _print_lock:
@@ -463,7 +466,7 @@ def cmd_grade(args: argparse.Namespace) -> int:
     return 1 if errors else 0
 
 
-def main(argv: Optional[List[str]] = None) -> int:
+def main(argv: Optional[list[str]] = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     sub = parser.add_subparsers(dest="cmd", required=True)
     g = sub.add_parser("generate")

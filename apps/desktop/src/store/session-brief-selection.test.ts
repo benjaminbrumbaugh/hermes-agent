@@ -23,7 +23,7 @@ const model = await import('@/components/pane-shell/tree/model')
 const tree = await import('@/components/pane-shell/tree/store')
 const { $selectedStoredSessionId, $sessions } = await import('./session')
 const { $briefsBySession, clearAllSessionBriefs } = await import('./session-brief')
-const { $focusedStoredSessionId } = await import('./session-states')
+const { $focusedStoredSessionId } = await import('./session-focus')
 
 const brief = (goal: string) => ({
   blockers: [],

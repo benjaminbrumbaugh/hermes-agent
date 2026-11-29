@@ -11,6 +11,9 @@ from typing import Any
 import pytest
 
 from agent.turn_finalizer import finalize_turn
+from tests.fixtures.storage_read import conversation
+from tests.fixtures.storage_seed import seed_messages, seed_session
+from tests.gateway.fixtures.storage_handles import close_storage_handles, storage_handle
 
 
 class _Compressor:
@@ -211,12 +214,11 @@ def test_summarizer_failure_never_costs_the_persisted_reply():
     assert len(agent.persist_calls) == 1 and len(messages) == 6
 
 
-# ── End-to-end: real AIAgent + real SessionDB ──
+# ── End-to-end: real AIAgent + native persistence ──
 
 
 def _real_agent(tmp_path, monkeypatch):
-    """Real ``AIAgent`` wired to a real ``SessionDB`` under a temp ``HERMES_HOME``."""
-    from hermes_state import SessionDB
+    """Real ``AIAgent`` wired to native persistence under a temp ``HERMES_HOME``."""
     from tests.agent.test_compression_concurrent_fork import _build_agent_with_db
 
     home = tmp_path / "home"
@@ -224,10 +226,11 @@ def _real_agent(tmp_path, monkeypatch):
     monkeypatch.setenv("HERMES_HOME", str(home))
     monkeypatch.setattr("hermes_cli.plugins.invoke_hook", lambda *_a, **_kw: [])
     monkeypatch.setattr("agent.auxiliary_client.set_runtime_main", lambda *a, **k: None)
+    monkeypatch.setattr("agent.session_brief.maybe_update_brief", lambda *a, **k: None)
 
-    db = SessionDB(db_path=home / "state.db")
+    db = storage_handle(home)
     sid = "TURN_END_E2E"
-    db.create_session(sid, source="cli")
+    seed_session(db, sid, "cli")
     agent = _build_agent_with_db(db, sid)
     agent.compression_enabled = True
     cc = agent.context_compressor
@@ -255,8 +258,8 @@ def _real_agent(tmp_path, monkeypatch):
 def _e2e_turn(agent, monkeypatch):
     history = [{"role": "user", "content": f"m{i} " + "x" * 400} for i in range(12)]
     # The prior turns are already durable rows (what a live session has before this turn).
-    agent._session_db.replace_messages(agent.session_id, history)
-    history = agent._session_db.get_messages_as_conversation(agent.session_id)
+    seed_messages(agent.persistence, agent.session_id, *history)
+    history = conversation(agent.persistence, agent.session_id)
     messages = [*history, {"role": "user", "content": "latest"}, {"role": "assistant", "content": "reply"}]
     agent._persist_user_message_idx = len(messages) - 2
     monkeypatch.setattr("agent.turn_context.estimate_request_tokens_rough", lambda *a, **k: 5_000)
@@ -270,16 +273,16 @@ def _e2e_turn(agent, monkeypatch):
 
 
 def test_e2e_compacts_and_persists_through_real_agent(tmp_path, monkeypatch):
-    """finalize → real compressor call → durable SessionDB rows hold the compacted transcript
+    """finalize → real compressor call → durable storage rows hold the compacted transcript
     with the reply intact."""
-    db, sid, agent = _real_agent(tmp_path, monkeypatch)
+    db, _sid, agent = _real_agent(tmp_path, monkeypatch)
 
     messages, result = _e2e_turn(agent, monkeypatch)
 
     agent.context_compressor.compress.assert_called_once()
     assert result["messages"] is messages
     assert messages[0]["content"].startswith("[CONTEXT COMPACTION]")
-    live = db.get_messages_as_conversation(agent.session_id)
+    live = conversation(db, agent.session_id)
     assert live and live[0]["content"].startswith("[CONTEXT COMPACTION]")
     assert live[-1]["role"] == "assistant" and live[-1]["content"] == "reply"
 
@@ -288,12 +291,12 @@ def test_e2e_defers_to_a_held_compression_lock(tmp_path, monkeypatch):
     """Another holder's per-session lock makes the eager pass a strict no-op — the reply is still
     persisted, nothing rotates, and the foreign lease is untouched."""
     db, sid, agent = _real_agent(tmp_path, monkeypatch)
-    assert db.try_acquire_compression_lock(sid, "external_holder") is True
+    assert db.coordination.try_acquire_compression_lock(session_id=sid, holder="external_holder") is True
 
     messages, _ = _e2e_turn(agent, monkeypatch)
 
     agent.context_compressor.compress.assert_not_called()
     assert agent.session_id == sid
-    assert db.get_compression_lock_holder(sid) == "external_holder"
+    assert db.coordination.get_compression_lock_holder(session_id=sid) == "external_holder"
     assert len(messages) == 14
-    assert db.get_messages_as_conversation(sid)[-1]["content"] == "reply"
+    assert conversation(db, sid)[-1]["content"] == "reply"

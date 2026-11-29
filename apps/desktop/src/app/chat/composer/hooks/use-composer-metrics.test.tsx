@@ -1,8 +1,10 @@
 import { act, cleanup, render } from '@testing-library/react'
-import { StrictMode, useRef } from 'react'
+import { type RefObject, StrictMode, useRef } from 'react'
 import { afterEach, describe, expect, it, vi } from 'vitest'
 
 import { COMPOSER_HEIGHT_VAR, COMPOSER_SURFACE_HEIGHT_VAR, THREAD_SETTLED_CLEARANCE_VAR } from '@/app/chat/surface-vars'
+
+import { COMPOSER_MINIMAL_PX } from '../composer-utils'
 
 import { useComposerMetrics } from './use-composer-metrics'
 
@@ -74,6 +76,62 @@ const mockComposerRects = () =>
     return rect(28, 480)
   })
 
+const sized =
+  (ref: RefObject<HTMLDivElement | null>, height: number) =>
+  (node: HTMLDivElement | null): void => {
+    if (node) {
+      node.getBoundingClientRect = () =>
+        ({ bottom: height, height, left: 0, right: 640, top: 0, width: 640, x: 0, y: 0, toJSON: () => ({}) }) as DOMRect
+    }
+
+    ref.current = node
+  }
+
+function WidthHarness({
+  dockHeight,
+  surfaceHeight,
+  width = 640
+}: {
+  dockHeight: number
+  surfaceHeight: number
+  width?: number
+}) {
+  const composerDockRef = useRef<HTMLDivElement | null>(null)
+  const composerRef = useRef<HTMLFormElement | null>(null)
+  const composerSurfaceRef = useRef<HTMLDivElement | null>(null)
+  const editorRef = useRef<HTMLDivElement | null>(null)
+
+  const fit = useComposerMetrics({
+    composerDockRef,
+    composerRef,
+    composerSurfaceRef,
+    editorRef,
+    poppedOut: false,
+    running: false
+  })
+
+  return (
+    <div data-chat-surface="">
+      <div ref={sized(composerDockRef, dockHeight)}>
+        <form
+          ref={node => {
+            composerRef.current = node
+
+            if (node) {
+              node.getBoundingClientRect = () => ({ width, height: surfaceHeight }) as DOMRect
+            }
+          }}
+        >
+          <output data-testid="fit">{JSON.stringify(fit)}</output>
+          <div ref={sized(composerSurfaceRef, surfaceHeight)}>
+            <div ref={editorRef} />
+          </div>
+        </form>
+      </div>
+    </div>
+  )
+}
+
 describe('useComposerMetrics', () => {
   afterEach(() => {
     cleanup()
@@ -82,6 +140,63 @@ describe('useComposerMetrics', () => {
     surfaceHeight = 72
     syncMetrics = undefined
     vi.restoreAllMocks()
+    delete window.document.documentElement.dataset.hermesDesktopHost
+  })
+
+  // Native Desktop collapses its composer at main's fixed widths and never
+  // splits the row into one column, whatever --composer-control-size resolves
+  // to (a theme's larger base font size grows that rem token).
+  it("keeps main's collapse widths in native Desktop whatever the control-size token measures", () => {
+    const fitAt = (width: number) => {
+      const style = vi.spyOn(window, 'getComputedStyle').mockReturnValue({
+        getPropertyValue: (name: string) => (name === '--composer-control-size' ? '30px' : '')
+      } as unknown as CSSStyleDeclaration)
+
+      const { getByTestId, unmount } = render(<WidthHarness dockHeight={200} surfaceHeight={120} width={width} />)
+      const fit = JSON.parse(getByTestId('fit').textContent!) as { minimal: boolean; singleColumn: boolean }
+      unmount()
+      style.mockRestore()
+
+      return fit
+    }
+
+    expect(fitAt(COMPOSER_MINIMAL_PX + 1)).toMatchObject({ minimal: false, singleColumn: false })
+    expect(fitAt(COMPOSER_MINIMAL_PX - 1)).toMatchObject({ minimal: true, singleColumn: false })
+    expect(fitAt(60)).toMatchObject({ minimal: true, singleColumn: false })
+  })
+
+  it('uses a single control column below the two-touch-target budget', () => {
+    window.document.documentElement.dataset.hermesDesktopHost = 'browser'
+    vi.spyOn(window, 'getComputedStyle').mockReturnValue({
+      getPropertyValue: () => '44px'
+    } as unknown as CSSStyleDeclaration)
+    const { getByTestId } = render(<WidthHarness dockHeight={200} surfaceHeight={120} width={80} />)
+    expect(JSON.parse(getByTestId('fit').textContent!)).toMatchObject({ minimal: true, singleColumn: true })
+    vi.restoreAllMocks()
+  })
+
+  it('collapses extra controls earlier when touch targets consume more width', () => {
+    window.document.documentElement.dataset.hermesDesktopHost = 'browser'
+
+    const minimalAt = (controlPx: number) => {
+      const style = vi.spyOn(window, 'getComputedStyle').mockReturnValue({
+        getPropertyValue: (name: string) => (name === '--composer-control-size' ? `${controlPx}px` : '')
+      } as unknown as CSSStyleDeclaration)
+
+      // Just past the point where desktop-size controls still fit.
+      const { getByTestId, unmount } = render(
+        <WidthHarness dockHeight={200} surfaceHeight={120} width={COMPOSER_MINIMAL_PX + 1} />
+      )
+
+      const { minimal } = JSON.parse(getByTestId('fit').textContent!) as { minimal: boolean }
+      unmount()
+      style.mockRestore()
+
+      return minimal
+    }
+
+    expect(minimalAt(24)).toBe(false)
+    expect(minimalAt(44)).toBe(true)
   })
 
   it('retains the running dock clearance when the turn settles, then releases it for the next run', () => {

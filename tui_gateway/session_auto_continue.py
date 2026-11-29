@@ -101,6 +101,7 @@ def _maybe_schedule_auto_continue(sid: str, session: dict, session_key: str) -> 
                 session["_auto_continue_scheduled"] = False  # a real user prompt beat us; it clears the marker
                 return
             session["running"] = True
+            session["_notif_turn_claim"] = claim = object()  # the exception release below frees only this claim
             session["last_active"] = time.time()
         # Ownership admission BEFORE message.start: a sibling backend sharing this HERMES_HOME may have written the
         # marker and still be mid-turn. Leave the marker so a later resume retries.
@@ -128,7 +129,7 @@ def _maybe_schedule_auto_continue(sid: str, session: dict, session_key: str) -> 
                     **({"display_metadata": {"notification_category": "diagnostic"}} if diagnostic else {}))
         except Exception as exc:
             _notif_log_failure("auto-continue dispatch failed", exc)
-            _notif_release_turn(session)  # rebound from session_notifications
+            _notif_release_claim(session, claim)  # a user turn admitted after a refusal keeps its ``running``
     if _start_session_work(kickoff, name=f"auto-continue-{sid}") is None:
         session["_auto_continue_scheduled"] = False
         return None
@@ -318,16 +319,17 @@ def _session_compression_in_flight(session: dict) -> bool:
     ``_session_has_compression_in_flight``, #56391); this is the local-RPC twin. Both
     blocking reads run off the event loop so a large state.db never freezes the dispatcher.
     """
+    if session.get("_manual_compress_active"):  # held before/after the DB lock row exists (#133504)
+        return True
     agent = session.get("agent")
     sid = str(getattr(agent, "session_id", "") or "") or str(session.get("session_key") or "")
     if not sid:
         return False
     try:
-        with _session_db(session) as db:
-            get_holder = getattr(db, "get_compression_lock_holder", None)
-            if not callable(get_holder):
+        with _session_db(session) as db, _persistence_for(db) as persistence:
+            if persistence is None:
                 return False
-            holder = get_holder(sid)
+            holder = persistence.coordination.get_compression_lock_holder(session_id=sid)
     except Exception:
         logger.debug("compression in-flight check failed for session %s", sid, exc_info=True)
         return False
@@ -358,24 +360,43 @@ def _persist_queued_user_row(session: dict, envelope: dict, display_kind: str | 
     if isinstance(staged, dict) and isinstance(staged.get("_row_id"), int):
         # Merge sync: the envelope text grew; the already-written row must not lag it.
         if staged.get("content") != envelope.get("text"):
-            with _session_db(session) as db:
-                if db is None:
+            with _session_db(session) as db, _persistence_for(db) as persistence:
+                if persistence is None:
                     return
                 try:
-                    db.set_user_message_content(session.get("session_key"), staged["_row_id"], envelope["text"])
+                    # The staged dict records the session its row was written under; a rotated-away
+                    # ``session_key`` misses that row's session_id and the merge update no-ops. An
+                    # in-place compaction of the live turn may also have re-sequenced the row to a
+                    # new id (the original was deactivated and cloned): follow it or the update
+                    # no-ops against the dead original (#123675).
+                    key = _submit_row_owner_key(staged, session)
+                    live_id = persistence.messages.resolve_active_row_id(key, staged["_row_id"])
+                    updated = live_id is not None and bool(
+                        persistence.messages.set_user_message_content(key, live_id, envelope["text"]))
                 except Exception:
                     logger.debug("queued-prompt row merge update failed", exc_info=True)
                     return
-            staged["content"] = envelope["text"]
+            if not updated:
+                # No live row carries the prompt any more (compaction re-sequenced it away):
+                # drop the staged row so the drained turn writes its own, rather than letting
+                # the envelope claim a durable row that no longer exists.
+                envelope.pop("_submit_user_row", None)
+                return
+            staged["_row_id"], staged["content"] = live_id, envelope["text"]
         return
-    staged = _write_submit_user_row(session, envelope.get("text"), display_kind)
+    # ``display_metadata`` marker: ``reopen_session`` retires still-marked rows after a restart
+    # discarded the in-memory queue (#125577); the drain's replacement row is unmarked.
+    from persistence.conversation.messages import QUEUED_PROMPT_METADATA_KEY
+    staged = _write_submit_user_row(
+        session, envelope.get("text"), display_kind,
+        accept_metadata={QUEUED_PROMPT_METADATA_KEY: True})
     if staged is not None:
         envelope["_submit_user_row"] = staged
         if display_kind:
             envelope["_queued_display_kind"] = display_kind
 
 
-def _replace_queued_user_row_for_turn(session: dict, queued: dict) -> dict | None:
+def _replace_queued_user_row_for_turn(session: dict, queued: dict, is_dispatching: bool = False) -> dict | None:
     """Re-place a queued prompt's accept-time row at the transcript END before dispatching its turn.
 
     The accept-time write lands BEFORE the in-flight turn's assistant rows (raw ``[uA, uB, aA]``), and
@@ -391,16 +412,33 @@ def _replace_queued_user_row_for_turn(session: dict, queued: dict) -> dict | Non
         return None  # no accept-time row (write failed / pre-feature envelope): the turn persists as before
     # Append the replacement FIRST: if that write fails nothing is deactivated, the accept-time row
     # stays active (the message stays visible) and the turn's crash persist persists it as before.
-    _persist_submit_user_row(session, queued.get("text"), queued.get("_queued_display_kind"))
+    # The DISPATCHING envelope's replacement carries no marker (its turn adopts the row immediately);
+    # still-queued envelopes keep the never-drained marker (#125577) so a restart between drains
+    # retires the row rather than gluing the never-run prompt into the previous turn.
+    if is_dispatching:
+        _persist_submit_user_row(session, queued.get("text"), queued.get("_queued_display_kind"))
+    else:
+        from persistence.conversation.messages import QUEUED_PROMPT_METADATA_KEY
+        _persist_submit_user_row(session, queued.get("text"), queued.get("_queued_display_kind"),
+                                 accept_metadata={QUEUED_PROMPT_METADATA_KEY: True})
     fresh = session.get("_submit_user_row")
     if not (isinstance(fresh, dict) and isinstance(fresh.get("_row_id"), int)):
         return None  # re-append wrote nothing: keep the accept-time row active
     queued["_submit_user_row"] = fresh  # the envelope follows the live row (a retry drains cleanly)
-    with _session_db(session) as db:
-        if db is None:
+    with _session_db(session) as db, _persistence_for(db) as persistence:
+        if persistence is None:
             return
         try:
-            db.deactivate_message(session.get("session_key"), early["_row_id"])
+            # The accept-time dict records the session its row was written under; a rotated-away
+            # ``session_key`` would miss it and leave that row ACTIVE beside its replacement in the
+            # continuation — the [uA, uB, aA] shape this function exists to prevent. An in-place
+            # compaction of the live turn may also have re-sequenced the row to a new id: deactivate
+            # the row that is live NOW, or the clone stays active beside its replacement and the
+            # queued prompt is active twice after the drain (#123675).
+            key = _submit_row_owner_key(early, session)
+            live_id = persistence.messages.resolve_active_row_id(key, early["_row_id"])
+            if live_id is not None:
+                persistence.messages.deactivate_message(key, live_id)
         except Exception:
             # Both rows briefly active merges in projection but never loses the message; deleting or
             # losing text would be worse.
@@ -435,6 +473,8 @@ def _handle_busy_submit(
     with session["history_lock"]:
         if not session.get("running"):
             return None  # turn ended since prompt.submit's busy check; caller retries on the idle session
+        if not external_submission_id:
+            session["_turn_user_input"] = True
         # Files staged in the Desktop composer belong to the interactive owner.
         image_paths = [] if external_submission_id else list(session.get("attached_images", []))
         if image_paths:
@@ -483,17 +523,17 @@ def _handle_busy_submit(
     })
 
 
-def _drain_queued_prompt(rid, sid: str, session: dict) -> bool:
-    """Fire a queued next-turn prompt if one is waiting and the session is idle. True when dispatched: the caller
-    skips lower-priority follow-ups this cycle (the user's message wins)."""
+def _claim_queued_prompt(session):
+    """Take one envelope under admission; external work never adopts controller provenance."""
     closing_external_ids: list[str] = []
     queued = None
     external_submission_id = None
     queue_generation = 0
     missing_external_owner = False
+    claim = None
     with _session_turn_admission(session) as admitted:
         if not admitted:
-            return False
+            return None, 0, False, [], None
         if session.get("_closing"):
             closing_external_ids = _queued_external_submission_ids(session)
             retained = [
@@ -505,7 +545,7 @@ def _drain_queued_prompt(rid, sid: str, session: dict) -> bool:
         else:
             queued = session.get("queued_prompt")
             if not queued or session.get("running"):
-                return False
+                return None, 0, False, [], None
             queue_generation = int(session.get("_queued_prompt_generation", 0))
             _ac_set_queue(session, session.get("queued_prompts") or [])
             external_submission_id = queued.get("external_submission_id")
@@ -525,6 +565,36 @@ def _drain_queued_prompt(rid, sid: str, session: dict) -> bool:
                     _attach_session_transport(session, queued_transport)
             if not missing_external_owner:
                 session["running"] = True
+                session["_notif_turn_claim"] = claim = object()
+    return queued, queue_generation, missing_external_owner, closing_external_ids, claim
+
+
+def _prepare_queued_prompt_rows(session, queued):
+    # Re-place the accept-time rows (if any) at the transcript END before the turn's rows follow
+    # them, and slot the dispatching envelope's fresh row for adoption. EVERY queued envelope is
+    # re-placed in acceptance order: a later-accepted prompt's row must never sit behind while an
+    # earlier one heals past it, or a crash between drains would permanently render the later
+    # prompt before the earlier one. Under history_lock so a concurrent submit can't interleave
+    # its own row write between the re-append and the deactivation.
+    with session["history_lock"]:
+        dispatch_row = _replace_queued_user_row_for_turn(session, queued, is_dispatching=True)
+        still_queued = (([session["queued_prompt"]] if session.get("queued_prompt") else [])
+                        + list(session.get("queued_prompts") or []))
+        for envelope in still_queued:
+            _replace_queued_user_row_for_turn(session, envelope)
+        # The single adoption slot must hold the DISPATCHING envelope's row (the loop above leaves
+        # the last processed one there) or the turn would adopt the wrong prompt's row.
+        if dispatch_row is not None:
+            session["_submit_user_row"] = dispatch_row
+        else:
+            session.pop("_submit_user_row", None)
+
+
+def _drain_queued_prompt(rid, sid: str, session: dict) -> bool:
+    """Fire a queued next-turn prompt if one is waiting and the session is idle. True when dispatched: the caller
+    skips lower-priority follow-ups this cycle (the user's message wins)."""
+    queued, queue_generation, missing_external_owner, closing_external_ids, claim = _claim_queued_prompt(session)
+    external_submission_id = queued.get("external_submission_id") if queued else None
     if closing_external_ids:
         for submission_id in closing_external_ids:
             _emit_external_queue_failure(
@@ -542,66 +612,55 @@ def _drain_queued_prompt(rid, sid: str, session: dict) -> bool:
         _drain_queued_prompt(rid, sid, session)
         return True
 
-    # External submissions are admitted only for the in-process Desktop owner.
-    # A config flip while queued must not move them to an isolated host.
-    use_compute_host = False if external_submission_id else _session_uses_compute_host(session)
-    generation_cancelled = False
-    with session["history_lock"]:
-        if int(session.get("_queued_prompt_generation", 0)) != queue_generation:
-            generation_cancelled = True
-            if not external_submission_id:
-                advanced = session.get("queued_prompt")
-                _ac_set_queue(
-                    session,
-                    [queued, *([advanced] if advanced else []), *(session.get("queued_prompts") or [])],
-                )
-            session["running"] = False
-    if generation_cancelled:
-        if external_submission_id:
-            assert isinstance(external_submission_id, str)
-            _emit_external_queue_failure(
-                sid, external_submission_id, "External turn cancelled before dispatch")
-        return True
-
-    kwargs: dict = {"queued_prompt_generation": queue_generation}
-    if queued.get("image_paths"):
-        kwargs["image_paths"] = queued["image_paths"]
-    if external_submission_id:
-        kwargs.update(external_submission_id=external_submission_id, image_paths=[])
-    # Re-place the accept-time rows (if any) at the transcript END before the turn's rows follow
-    # them, and slot the dispatching envelope's fresh row for adoption. EVERY queued envelope is
-    # re-placed in acceptance order: a later-accepted prompt's row must never sit behind while an
-    # earlier one heals past it, or a crash between drains would permanently render the later
-    # prompt before the earlier one. Under history_lock so a concurrent submit can't interleave
-    # its own row write between the re-append and the deactivation.
-    with session["history_lock"]:
-        dispatch_row = _replace_queued_user_row_for_turn(session, queued)
-        still_queued = (([session["queued_prompt"]] if session.get("queued_prompt") else [])
-                        + list(session.get("queued_prompts") or []))
-        for envelope in still_queued:
-            _replace_queued_user_row_for_turn(session, envelope)
-        # The single adoption slot must hold the DISPATCHING envelope's row (the loop above leaves
-        # the last processed one there) or the turn would adopt the wrong prompt's row.
-        if dispatch_row is not None:
-            session["_submit_user_row"] = dispatch_row
-        else:
-            session.pop("_submit_user_row", None)
-    # The compute-host frame has no author field, so only the inline runner receives it.
-    author_kwargs = {"turn_author": queued["turn_author"]} if queued.get("turn_author") else {}
     dispatch_failed = False
     try:
+        # External submissions are admitted only for the in-process Desktop owner.
+        # A config flip while queued must not move them to an isolated host.
+        use_compute_host = False if external_submission_id else _session_uses_compute_host(session)
+        generation_cancelled = False
+        with session["history_lock"]:
+            if int(session.get("_queued_prompt_generation", 0)) != queue_generation:
+                generation_cancelled = True
+                if not external_submission_id:
+                    advanced = session.get("queued_prompt")
+                    _ac_set_queue(
+                        session,
+                        [queued, *([advanced] if advanced else []), *(session.get("queued_prompts") or [])],
+                    )
+        if generation_cancelled:
+            _notif_release_claim(session, claim)
+            if external_submission_id:
+                assert isinstance(external_submission_id, str)
+                _emit_external_queue_failure(
+                    sid, external_submission_id, "External turn cancelled before dispatch")
+            return True
+
+        kwargs: dict = {"queued_prompt_generation": queue_generation}
+        if queued.get("image_paths"):
+            kwargs["image_paths"] = queued["image_paths"]
+        if external_submission_id:
+            kwargs.update(external_submission_id=external_submission_id, image_paths=[])
+        _prepare_queued_prompt_rows(session, queued)
+        # The compute-host frame has no author field, so only the inline runner receives it.
+        author_kwargs = {"turn_author": queued["turn_author"]} if queued.get("turn_author") else {}
         if not use_compute_host:
-            _run_prompt_submit(rid, sid, session, queued["text"], **kwargs, **author_kwargs)
+            dispatched = _run_prompt_submit(rid, sid, session, queued["text"], **kwargs, **author_kwargs)
+            if dispatched is False:
+                # Admission already emitted any terminal receipt. Retire this
+                # dispatcher's token without releasing a racing successor turn.
+                _notif_release_claim(session, claim)
+                dispatch_failed = True
         elif (resp := _submit_prompt_to_compute_host(rid, sid, session, queued["text"], **kwargs)).get("error"):
             with session["history_lock"]:
-                session["running"] = False
-                _clear_inflight_turn(session)
+                if session.get("_notif_turn_claim") is claim:
+                    _clear_inflight_turn(session)
+            _notif_release_claim(session, claim)
             _emit("error", sid, {
                 "message": str((resp.get("error") or {}).get("message") or "queued prompt failed")})
             dispatch_failed = True
     except Exception as exc:
         _notif_log_failure("queued prompt dispatch failed", exc)
-        _notif_release_turn(session)
+        _notif_release_claim(session, claim)
         if external_submission_id:
             _emit_external_queue_failure(
                 sid, external_submission_id,

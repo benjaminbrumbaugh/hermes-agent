@@ -30,7 +30,7 @@ export const slashCmdSessionEn = {
     },
     fast: {
       mode: (mode: string) => `fast mode: ${mode}`,
-      usage: 'usage: /fast [normal|fast|status|on|off|toggle]'
+      usage: 'usage: /fast [normal|fast|ultrafast|status|on|off|toggle]'
     },
     indicator: {
       current: (style: string) => `indicator: ${style}`,
@@ -39,6 +39,10 @@ export const slashCmdSessionEn = {
     },
     model: {
       cancel: 'Cancel',
+      confirmStale: 'Model not switched: the session changed before the confirmation landed; run /model again.',
+      confirmTitle: (model: string) => `Confirm model switch to ${model}`,
+      // {0}=model picked during a turn, {1}=the owner's refusal reason
+      deferredRefused: (model: string, reason: string) => `model switch to ${model} failed (${reason}); keeping the current model`,
       expensiveDetail: 'This model has unusually high known pricing.',
       expensiveTitle: 'Expensive model selection',
       invalidResponse: 'error: invalid response: model switch',
@@ -77,6 +81,9 @@ export const slashCmdSessionEn = {
     usage: {
       balanceTitle: 'Balance',
       compressions: (count: string) => `Compressions: ${count}`,
+      cacheCold: 'Prompt cache: cold (the next message re-processes the full prompt)',
+      // {0}=time left before the prompt cache goes cold
+      cacheLive: (remaining: string) => `Prompt cache: live, ${remaining} left`,
       // {0}=used tokens (with ~ mark when estimated), {1}=max tokens, {2}=percent (with ~ mark)
       context: (used: string, max: string, percent: string) => `Context: ${used} / ${max} (${percent}%)`,
       cta: 'Run /subscription to change plan · /topup to add to your balance',

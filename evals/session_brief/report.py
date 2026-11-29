@@ -27,26 +27,26 @@ CRITICAL = ("state.wrong", "waiting.missing", "fact.invented")
 MAX_VERBOSE_RATE = 0.10
 
 
-def load(run_dir: Path) -> Dict[str, Any]:
+def load(run_dir: Path) -> dict[str, Any]:
     run = json.loads((run_dir / "run.json").read_text(encoding="utf-8"))
     index = {e["fixture_id"]: e for e in json.loads((Path(run["corpus"]) / "index.json").read_text(encoding="utf-8"))}
-    grades: List[Dict[str, Any]] = []
+    grades: list[dict[str, Any]] = []
     for line in (run_dir / "grades.jsonl").read_text(encoding="utf-8").splitlines():
         if line.strip():
             grades.append(json.loads(line))
     return {"run": run, "index": index, "grades": grades}
 
 
-def scorecard(data: Dict[str, Any]) -> Dict[str, Any]:
-    by_variant: Dict[str, List[Dict[str, Any]]] = collections.defaultdict(list)
+def scorecard(data: dict[str, Any]) -> dict[str, Any]:
+    by_variant: dict[str, list[dict[str, Any]]] = collections.defaultdict(list)
     for g in data["grades"]:
         by_variant[g["variant"]].append(g)
-    cards: Dict[str, Any] = {}
+    cards: dict[str, Any] = {}
     for variant, grades in sorted(by_variant.items()):
         scored = [g for g in grades if isinstance((g.get("grade") or {}).get("glance_score"), (int, float))]
         gen_errors = [g for g in grades if g.get("grade") is None]
         failures = collections.Counter()
-        per_bucket: Dict[str, List[float]] = collections.defaultdict(list)
+        per_bucket: dict[str, list[float]] = collections.defaultdict(list)
         state_confusion = collections.Counter()
         for g in scored:
             gr = g["grade"]
@@ -84,7 +84,7 @@ def scorecard(data: Dict[str, Any]) -> Dict[str, Any]:
     return cards
 
 
-def worst(data: Dict[str, Any], variant: str, limit: int) -> List[Dict[str, Any]]:
+def worst(data: dict[str, Any], variant: str, limit: int) -> list[dict[str, Any]]:
     rows = [g for g in data["grades"] if g["variant"] == variant and isinstance((g.get("grade") or {}).get("glance_score"), (int, float))]
     rows.sort(key=lambda g: g["grade"]["glance_score"])
     out = []
