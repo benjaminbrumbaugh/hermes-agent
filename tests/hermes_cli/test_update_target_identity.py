@@ -25,6 +25,12 @@ def git(root, *args):
 
 @pytest.fixture
 def update_tree(tmp_path, monkeypatch):
+    from hermes_platform.resolver import git as git_resolver
+
+    # Resolve the host's developer directory before consumers install git-only
+    # subprocess fences; retain real resolver usability checks and real git.
+    developer_dir = git_resolver._probe_xcode_select_developer_dir()
+    monkeypatch.setattr(git_resolver, '_probe_xcode_select_developer_dir', lambda _env=None: developer_dir)
     monkeypatch.setenv('GIT_CONFIG_GLOBAL', str(tmp_path / 'git-config'))
     monkeypatch.setenv('GIT_CONFIG_NOSYSTEM', '1')
     monkeypatch.setenv('GIT_ALLOW_PROTOCOL', 'file')
@@ -56,6 +62,8 @@ def update_tree(tmp_path, monkeypatch):
     newer = git(origin, 'rev-parse', 'HEAD')
 
     monkeypatch.setattr(cli_main, 'PROJECT_ROOT', clone)
+    # Every consumer deliberately runs this disposable source on the host Python.
+    monkeypatch.setenv('PYTHONPATH', str(clone))
     monkeypatch.setattr(update_receipt, '_code_identity', lambda **_: {'commit': base})
     monkeypatch.setattr(cli_main, '_run_pre_update_backup', lambda *_: 'release-snapshot')
     monkeypatch.setattr(cli_main, '_pause_windows_gateways_for_update', lambda: None)
@@ -94,6 +102,32 @@ def _publish_stable(monkeypatch, t):
 
     monkeypatch.setattr(source_releases, '_resolve_stable', lambda repository, *_: source_releases.SourceTarget(
         'stable', 'stable', repository, commit=t.wanted, version='1.1.0'))
+
+
+def _install_git_fault(monkeypatch, fault):
+    """Fault both git entry points while retaining real custody for delegated calls."""
+    from hermes_cli import update_custody
+
+    real_run, real_git = subprocess.run, update_custody.run_git
+    seam = threading.local()
+
+    def guarded_run(command, *args, **kwargs):
+        if getattr(seam, 'custody', False):
+            return real_run(command, *args, **kwargs)
+        return fault(command, *args, call=real_run, **kwargs)
+
+    def guarded_git(git_cmd, git_args, **kwargs):
+        def call(_command, **options):
+            seam.custody = True
+            try:
+                return real_git(git_cmd, git_args, **options)
+            finally:
+                seam.custody = False
+
+        return fault([*git_cmd, *git_args], call=call, **kwargs)
+
+    monkeypatch.setattr(subprocess, 'run', guarded_run)
+    monkeypatch.setattr(update_custody, 'run_git', guarded_git)
 
 
 @pytest.mark.parametrize('case', ['main', 'explicit', 'missing', 'no-move', 'wrong-branch',
@@ -137,7 +171,7 @@ def test_branch_update_uses_real_refs_and_completion_request(update_tree, monkey
                     capture_output=True, text=True, encoding='utf-8')
         return found.stdout.strip() or '<no upstream>'
 
-    def fault(command, *args, **kwargs):
+    def fault(command, *args, call, **kwargs):
         assert Path(command[0]).name.lower() in {'git', 'git.exe'} or command[0] == sys.executable, command
         assert Path(kwargs['cwd']).resolve() in {t.clone, t.origin}, command
         # The upstream sync's tree move (`pull upstream main` on older updaters, a local merge of
@@ -148,13 +182,13 @@ def test_branch_update_uses_real_refs_and_completion_request(update_tree, monkey
         if 'merge' in command and '--ff-only' in command and not upstream_move:
             if case == 'no-move':
                 return subprocess.CompletedProcess(command, 0, stdout='', stderr='')
-            result = run(command, *args, **kwargs)
+            result = call(command, *args, **kwargs)
             if case in {'wrong-branch', 'fork-upstream-wrong-branch'}:
                 run(['git', 'checkout', '-qb', 'wrong'], cwd=t.clone, check=True, capture_output=True)
             if case == 'fork-upstream-reverted':
                 run(['git', 'reset', '--hard', t.base], cwd=t.clone, check=True, capture_output=True)
             return result
-        result = run(command, *args, **kwargs)
+        result = call(command, *args, **kwargs)
         if upstream_move and case.startswith('fork-late'):
             if case.endswith('wrong-branch'):
                 run(['git', 'checkout', '-qb', 'wrong'], cwd=t.clone, check=True, capture_output=True)
@@ -164,7 +198,7 @@ def test_branch_update_uses_real_refs_and_completion_request(update_tree, monkey
             pushes.append(result.returncode)
         return result
 
-    monkeypatch.setattr(subprocess, 'run', fault)
+    _install_git_fault(monkeypatch, fault)
     fails = case in {'missing', 'check-missing', 'no-move', 'wrong-branch',
                      'fork-upstream-wrong-branch', 'fork-upstream-reverted',
                      'fork-late-wrong-branch', 'fork-late-reverted'}
@@ -173,6 +207,10 @@ def test_branch_update_uses_real_refs_and_completion_request(update_tree, monkey
             cli_main.cmd_update(t.args)
         assert error.value.code == 1
         assert t.requests == []
+        if case == 'no-move':
+            assert 'Code did not move — update was a no-op.' in capsys.readouterr().out
+        elif case == 'wrong-branch':
+            assert "checkout is on 'wrong' — not claiming success." in capsys.readouterr().out
         if case.startswith('fork-late'):
             assert git(t.clone, 'show', 'stash@{0}:.gitignore') == local_work.decode().strip()
             assert local.read_bytes() != local_work
@@ -227,10 +265,9 @@ def test_stable_git_uses_remote_identity_without_moving_local_tags(update_tree, 
         git(t.origin, 'branch', 'retained-branch', t.newer)
         t.args.branch = 'retained-branch'
         expected = t.newer
-    run = subprocess.run
     calls = []
 
-    def guarded_run(command, *args, **kwargs):
+    def guarded_run(command, *args, call, **kwargs):
         command = list(map(str, command))
         assert Path(command[0]).name.lower() in {'git', 'git.exe'}, command
         cwd = Path(kwargs.get('cwd', os.getcwd())).resolve()
@@ -239,9 +276,9 @@ def test_stable_git_uses_remote_identity_without_moving_local_tags(update_tree, 
         calls.append(command)
         if 'fetch' in command and t.wanted in command and server == 'fetch-refused':
             return subprocess.CompletedProcess(command, 128, stdout='', stderr='fixture: raw SHA wants disabled')
-        return run(command, *args, **kwargs)
+        return call(command, *args, **kwargs)
 
-    monkeypatch.setattr(subprocess, 'run', guarded_run)
+    _install_git_fault(monkeypatch, guarded_run)
     if server == 'fetch-refused':
         with pytest.raises(SystemExit) as error:
             cli_main.cmd_update(t.args)

@@ -347,6 +347,9 @@ def _patch_update_flow(monkeypatch, repo, run_real_git=True):
     repo (the whole point of these regressions).
     """
     monkeypatch.setattr(hermes_main, "PROJECT_ROOT", repo)
+    # Deliberately select the fixture checkout on this interpreter, as a wrapper
+    # would: keep the real owning-install guard without retargeting to the host.
+    monkeypatch.setenv("PYTHONPATH", str(repo))
     monkeypatch.setattr(hermes_main, "_resolve_update_branch", lambda args: "main")
     monkeypatch.setattr(hermes_main, "_is_windows", lambda: False)
     monkeypatch.setattr(main_install_repair, "_is_windows", lambda: False)
