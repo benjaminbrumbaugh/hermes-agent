@@ -75,7 +75,9 @@ def _sweep_killed_run_roots(root: str) -> None:
         from hermes_constants_scratch import prune_idle_entries
     except ImportError:  # runner invoked from outside the repo root
         return
-    prune_idle_entries(Path(root), 24, frozenset())
+    # An explicit allocation belongs to the caller; age does not prove its entries dead.
+    if not os.environ.get("PYTEST_DEBUG_TEMPROOT"):
+        prune_idle_entries(Path(root), 24, frozenset())
 
 
 def _rmtree_force(path: str) -> None:
@@ -100,7 +102,29 @@ def _runner_scratch_root() -> str:
     whoever created it first: a root-owned root (a container or system-service run) makes every
     later makedirs/mkdtemp here fail with EPERM for every other user on the host, with no way
     back that does not need root. Keying by uid means no run is blocked by another's leftovers.
+
+    A nonempty PYTEST_DEBUG_TEMPROOT takes precedence over this default (and TMPDIR).
+    It must name an existing absolute directory owned by this user, not writable by others.
+    The caller supplies exclusive allocation outside the native Hermes home, on disk with
+    a short, non-hidden path if the suite needs sockets/search. We never sweep caller entries:
+    age is not liveness. Each attempt still gets a fresh r-* child, removed after it exits;
+    the caller retains responsibility for interrupted attempts and the allocation itself.
+    Empty/unset selects the default; an invalid explicit root fails without a fallback.
     """
+    explicit = os.environ.get("PYTEST_DEBUG_TEMPROOT")
+    if explicit:
+        root = Path(explicit)
+        if not root.is_absolute():
+            raise ValueError("PYTEST_DEBUG_TEMPROOT must be absolute")
+        root = root.resolve(strict=True)
+        if not root.is_dir():
+            raise ValueError("PYTEST_DEBUG_TEMPROOT must be an existing directory")
+        info = root.stat()
+        if hasattr(os, "getuid") and info.st_uid != os.getuid():
+            raise ValueError("PYTEST_DEBUG_TEMPROOT must be owned by the current user")
+        if os.name != "nt" and info.st_mode & 0o022:
+            raise ValueError("PYTEST_DEBUG_TEMPROOT must not be writable by other users")
+        return str(root)
     name = "hermes-pytest" + (f"-{os.getuid()}" if hasattr(os, "getuid") else "")
     if os.name == "nt" or not os.path.isdir("/var/tmp"):  # no-tmp: ok — probing the disk-backed FHS root
         root = os.path.join(tempfile.gettempdir(), name)
@@ -657,6 +681,8 @@ def _run_one_file_once(
     # Every tempfile.* call inside the test process lands in the same per-run root, so the
     # parent's cleanup of ``temproot`` removes them too instead of leaving them in /tmp.
     env["TMPDIR"] = temproot
+    # A non-repository fixture must never discover an enclosing developer checkout.
+    env["GIT_CEILING_DIRECTORIES"] = temproot
 
     subproc_start = time.monotonic()
     proc, pgid = start_pytest(file, pytest_args, repo_root, env, _runner_scratch_root())

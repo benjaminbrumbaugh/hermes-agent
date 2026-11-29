@@ -249,6 +249,8 @@ class TestSetChannelCLI:
         monkeypatch.setattr(socket.socket, "connect", _denied("socket.connect"))
         # Real root, real filesystem — but a temp one, never the checkout.
         monkeypatch.setenv("HERMES_INSTALL_ROOT", str(tmp_path))
+        # Deliberately run this disposable source on the test interpreter.
+        monkeypatch.setenv("PYTHONPATH", str(tmp_path))
 
     def _home(self, tmp_path, monkeypatch):
         home = tmp_path / ".hermes"

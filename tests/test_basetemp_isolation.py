@@ -21,6 +21,7 @@ def _sibling_root_only(monkeypatch):
     tests use a fake native home under tmp_path and must not create or prune anything real."""
     import os
 
+    monkeypatch.delenv("PYTEST_DEBUG_TEMPROOT", raising=False)
     real_isdir = os.path.isdir
     monkeypatch.setattr(suite_conftest.os.path, "isdir", lambda p: False if p == "/var/tmp" else real_isdir(p))  # no-tmp: ok — disables the disk-root branch
 

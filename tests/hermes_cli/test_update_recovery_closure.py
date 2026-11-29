@@ -100,7 +100,11 @@ def _killed_mid_write(tmp_path: Path, rel: str, committed: dict[str, str] | None
     (root / ".git/info/attributes").unlink()
 
     (tmp_path / "bin").mkdir()
-    launcher = _launchers._mint_shell_launcher("hermes", tmp_path / "bin", Path(sys.executable),
+    # Published launchers use store Python, not the test venv's editable install. Its finder
+    # can resolve a missing fixture bootstrap from SOURCE instead, bypassing the repair entirely.
+    # Use that interpreter's plain base Python; keep the torn tree and hostile stdlib file intact.
+    python = Path(getattr(sys, "_base_executable", sys.executable))
+    launcher = _launchers._mint_shell_launcher("hermes", tmp_path / "bin", python,
                                                _launchers._launcher_script("hermes", root, None))
     assert launcher is not None
     return root, env, original, launcher

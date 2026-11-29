@@ -1121,9 +1121,20 @@ def _pytest_disk_temp_root(native: Path) -> Path:
     """The root for relocated basetemps: the disk-backed runner root when the host has
     one (``scripts/run_tests_parallel.py::_runner_scratch_root``), else a plain (not
     dot-prefixed — hidden-dir search tests would see every fixture as hidden) sibling of
-    the native home. Entries idle for a day are swept on the way in."""
+    the native home. Default entries idle for a day are swept on the way in. An explicit
+    PYTEST_DEBUG_TEMPROOT instead confines relocation to the caller's allocation without
+    sweeping it; a root inside the native home is refused, never silently escaped."""
     from hermes_constants_scratch import prune_idle_entries
 
+    if os.environ.get("PYTEST_DEBUG_TEMPROOT"):
+        from scripts.run_tests_parallel import _runner_scratch_root
+
+        root = Path(_runner_scratch_root())
+        assert not root.is_relative_to(native.resolve()), (
+            f"explicit pytest temp root {root} resolves inside the operator's Hermes home {native}; "
+            "refusing to escape the caller's allocation (choose a root outside it)"
+        )
+        return root
     if os.name != "nt" and os.path.isdir("/var/tmp"):  # no-tmp: ok — disk-backed FHS root
         root = Path("/var/tmp/hermes-pytest")  # no-tmp: ok — /var/tmp is disk-backed by FHS, never tmpfs
     else:

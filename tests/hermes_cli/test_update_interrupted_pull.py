@@ -21,8 +21,10 @@ from hermes_cli import update_cmd
 
 
 def _git(root: Path, *args: str) -> str:
-    return subprocess.run(["git", "-C", str(root), *args], check=True, capture_output=True,
-                          text=True, encoding="utf-8").stdout.strip()
+    result = subprocess.run(["git", "-C", str(root), *args], check=False, capture_output=True,
+                            text=True, encoding="utf-8")
+    assert result.returncode == 0, f"{result.args!r} exited {result.returncode}\n{result.stdout}\n{result.stderr}"
+    return result.stdout.strip()
 
 
 _MULTI = "top = 1\nx = 0\ny = 0\nz = 0\nend = 1\n"
@@ -77,7 +79,9 @@ def checkout(tmp_path, monkeypatch):
     _git(origin, "update-index", "--chmod=+x", "tool.sh")
     _git(origin, "commit", "-qm", "B")
     root = tmp_path / "install"
-    _git(tmp_path, "clone", "-q", str(origin), str(root))
+    # Use local upload-pack rather than Apple Git's loose-object clone shortcut:
+    # that shortcut can fail copying objects or leave an unreadable object tree.
+    _git(tmp_path, "clone", "-q", "--no-local", str(origin), str(root))
     _git(root, "reset", "-q", "--hard", "HEAD~1")
     monkeypatch.setattr("hermes_cli.main.PROJECT_ROOT", root)
     return root, _git(root, "rev-parse", "HEAD"), _git(root, "rev-parse", "origin/main")
@@ -288,7 +292,9 @@ def test_concurrent_launches_take_turns_and_all_rerun_from_the_restored_tree(tmp
         (origin / name).write_text(f"V = 'new {i}'\n" * 50, encoding="utf-8", newline="")
     _git(origin, "commit", "-qam", "B")
     root = tmp_path / "install"
-    _git(tmp_path, "clone", "-q", str(origin), str(root))
+    # Use local upload-pack rather than Apple Git's loose-object clone shortcut:
+    # that shortcut can fail copying objects or leave an unreadable object tree.
+    _git(tmp_path, "clone", "-q", "--no-local", str(origin), str(root))
     _git(root, "reset", "-q", "--hard", "HEAD~1")
     pre, target = _git(root, "rev-parse", "HEAD"), _git(root, "rev-parse", "origin/main")
     for i, name in enumerate(names[:150]):  # git got halfway
@@ -591,15 +597,22 @@ def test_an_empty_head_answer_keeps_the_marker(tmp_path, monkeypatch, capsys):
     stub = tmp_path / "silent-git"
     stub.write_text("", encoding="utf-8")
     monkeypatch.setattr(er, "_git_executable", lambda recorded="": str(stub))
-    real_run = subprocess.run
+    from hermes_cli import update_custody
 
-    def silent(argv, *args, **kwargs):  # every git call "succeeds" with no output
-        if argv and argv[0] == str(stub):
-            return subprocess.CompletedProcess(argv, 0, "", "")
-        return real_run(argv, *args, **kwargs)
+    real_run_git = update_custody.run_git
+    calls = []
 
-    monkeypatch.setattr(subprocess, "run", silent)
+    def silent(git_cmd, args, **kwargs):
+        if git_cmd and git_cmd[0] == str(stub):
+            calls.append(list(args))
+            return subprocess.CompletedProcess([*git_cmd, *args], 0, "", "")
+        return real_run_git(git_cmd, args, **kwargs)
+
+    # Native owner-watched git uses Popen, not subprocess.run: inject at the
+    # common custody boundary so this tests an empty HEAD, not an exec failure.
+    monkeypatch.setattr(update_custody, "run_git", silent)
     assert er.restore_interrupted_pull(root) is False
+    assert ["rev-parse", "HEAD"] in calls
     assert marker.exists(), "an empty `rev-parse HEAD` deleted the marker over a torn tree"
     assert "Could not read HEAD" in capsys.readouterr().err
 

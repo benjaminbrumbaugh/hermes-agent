@@ -254,10 +254,24 @@ def test_a_stopped_unit_a_migration_retired_is_not_named_but_a_running_backend_a
     running = BackendItem("manual", True, pid=7, argv=["hermes", "serve", "--port", "9119"], this_home=True)
     monkeypatch.setattr(backends_host.SystemHost, "unit_environment",
                         lambda self, unit, scope: ({"HERMES_HOME": str(tmp_path)}, None))
+    # Ownership also inspects ExecStart for env launchers and profile flags. Supply this
+    # synthetic unit's properties, not this machine's systemctl (which may not exist).
+    probes = []
+
+    def unit_props(self, unit, scope):
+        assert (unit, scope) == (stopped.unit, stopped.scope)
+        probes.append(unit)
+        return {"ExecStart": "{ path=/usr/bin/hermes ; argv[]=hermes dashboard ; }"}
+
+    monkeypatch.setattr(backends_host.SystemHost, "unit_props", unit_props)
     monkeypatch.setattr(backends, "collect_backends", lambda: [stopped])
     assert (old_backend_notice(tmp_path) is not None) is stopped_unit_named
+    assert bool(probes) is stopped_unit_named  # retired units are not probed at all
     monkeypatch.setattr(backends, "collect_backends", lambda: [stopped, running])
-    assert "PID 7" in old_backend_notice(tmp_path)
+    notice = old_backend_notice(tmp_path)
+    assert notice is not None
+    assert "PID 7" in notice
+    assert ("hermes-dashboard.service" in notice) is stopped_unit_named
 
 
 @pytest.mark.parametrize("marked", [False, True])
