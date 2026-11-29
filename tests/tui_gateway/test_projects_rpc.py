@@ -37,7 +37,9 @@ def _fast_git_probe(monkeypatch):
 
     def _fake_run_git(cwd, *_a):
         d = str(cwd)
-        while d and d not in ("/", os.path.dirname(d)):
+        # Match native Git's discovery fence around each runner-owned attempt.
+        ceilings = os.environ.get("GIT_CEILING_DIRECTORIES", "").split(os.pathsep)
+        while d and d not in ("/", os.path.dirname(d)) and d not in ceilings:
             if os.path.isdir(os.path.join(d, ".git")):
                 return d
             d = os.path.dirname(d)

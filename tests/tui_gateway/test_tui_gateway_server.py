@@ -3213,7 +3213,9 @@ def test_command_dispatch_and_catalog_resolve_project_skills_from_the_session_cw
     # keyed by project root, not just platform + home).
     from agent import skill_utils
 
-    _two_repo_project_skill_sessions(tmp_path, monkeypatch)
+    repo_a, repo_b = _two_repo_project_skill_sessions(tmp_path, monkeypatch)
+    ambient_root = skill_utils.find_project_root()
+    assert ambient_root not in (repo_a, repo_b)
     for sid, own, other in (("sid-a", "alpha-skill", "beta-skill"), ("sid-b", "beta-skill", "alpha-skill")):
         catalog = server._methods["commands.catalog"]("c", {"session_id": sid})["result"]
         assert f"/{own}" in catalog["skills"] and f"/{other}" not in catalog["skills"]
@@ -3222,8 +3224,8 @@ def test_command_dispatch_and_catalog_resolve_project_skills_from_the_session_cw
         assert f"BODY OF {own.upper()}" in res["result"]["message"]
         miss = server._methods["command.dispatch"]("m", {"name": other, "arg": "", "session_id": sid})
         assert miss["error"]["code"] == 4018
-    # Nothing leaks past the RPC: the thread's logical cwd is unbound again.
-    assert skill_utils.find_project_root() is None
+    # Restore the ambient root, which need not be None for checkout-contained temp.
+    assert skill_utils.find_project_root() == ambient_root
 
 
 def test_command_dispatch_reviews_staged_skill_writes(tmp_path, monkeypatch):
