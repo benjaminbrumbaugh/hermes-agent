@@ -16,11 +16,15 @@ import re
 import threading
 import time
 import weakref
-from typing import Any, Callable, Dict, List, Optional
+from typing import Any, Callable, Optional
 
+from agent.agent_init_session import agent_interface
 from agent.auxiliary_client import call_llm
-from agent.message_content import flatten_message_text
-from agent.session_brief_tasks import TASK_STATES, normalize_tasks
+from persistence import SessionId
+from persistence.conversation.messages import TranscriptRead, TranscriptView
+from persistence.core.backend import PersistenceStore
+from session_rules.turns import flatten_message_text
+from persistence.conversation.brief import TASK_STATES, normalize_tasks
 
 logger = logging.getLogger(__name__)
 
@@ -34,10 +38,10 @@ _MESSAGE_CHARS = 1800
 _DELTA_CHARS = 24000
 _TOOL_ARGS_CHARS = 300
 
-_UPGRADE_THREADS: "weakref.WeakSet[threading.Thread]" = weakref.WeakSet()
+_UPGRADE_THREADS: weakref.WeakSet[threading.Thread] = weakref.WeakSet()
 
 # (brief dict) -> None; the gateway pushes it to the client.
-BriefCallback = Callable[[Dict[str, Any]], None]
+BriefCallback = Callable[[dict[str, Any]], None]
 FailureCallback = Callable[[str, BaseException], None]
 
 _BRIEF_SCHEMA = {
@@ -149,12 +153,12 @@ def _direct_user_text(message: Any) -> str:
     return "" if _synthetic_user_row(content) else content
 
 
-def _render_turn_delta(messages: List[Any]) -> str:
+def _render_turn_delta(messages: list[Any]) -> str:
     """Labeled, trimmed text of the turns since the last brief; tool results elided, think blocks dropped."""
     from agent.agent_runtime_helpers import strip_think_blocks
     from agent.context_compressor import _redact_compaction_text
 
-    parts: List[str] = []
+    parts: list[str] = []
     latest_user = ""
     latest_assistant = ""
     for msg in messages:
@@ -194,7 +198,7 @@ def _render_turn_delta(messages: List[Any]) -> str:
     return _elide("\n\n".join(parts) + "\n\n" + anchors, _DELTA_CHARS)
 
 
-def _render_brief_input(messages: List[Any]) -> str:
+def _render_brief_input(messages: list[Any]) -> str:
     """Bounded direct requests, paired historical responses and current outcome evidence.
 
     Historical responses can establish conversation tasks, not the current request's
@@ -203,11 +207,11 @@ def _render_brief_input(messages: List[Any]) -> str:
     from agent.agent_runtime_helpers import strip_think_blocks
     from agent.context_compressor import _redact_compaction_text
 
-    user_turns: List[str] = []
-    assistant_turns: List[str] = []
-    paired_outcomes: List[tuple[str, str]] = []
+    user_turns: list[str] = []
+    assistant_turns: list[str] = []
+    paired_outcomes: list[tuple[str, str]] = []
     current_request = ""
-    tool_results: List[str] = []
+    tool_results: list[str] = []
     for msg in messages:
         if not isinstance(msg, dict):
             continue
@@ -260,7 +264,7 @@ def _render_brief_input(messages: List[Any]) -> str:
     return _elide("\n\n".join(section for section in sections if section.split("\n", 1)[-1].strip()), _DELTA_CHARS)
 
 
-def _build_messages(previous: Optional[Dict[str, Any]], delta_text: str) -> List[Dict[str, str]]:
+def _build_messages(previous: Optional[dict[str, Any]], delta_text: str) -> list[dict[str, str]]:
     if previous:
         from agent.context_compressor import _redact_compaction_text
         prior = _redact_compaction_text(json.dumps(
@@ -283,7 +287,7 @@ def _build_messages(previous: Optional[Dict[str, Any]], delta_text: str) -> List
 _FENCE_RE = re.compile(r"```(?:json)?\s*(\{.*?\})\s*```", re.DOTALL)
 
 
-def _parse_brief(content: str) -> Optional[Dict[str, Any]]:
+def _parse_brief(content: str) -> Optional[dict[str, Any]]:
     raw = (content or "").strip()
     fenced = _FENCE_RE.search(raw)
     if fenced:
@@ -302,13 +306,13 @@ def _parse_brief(content: str) -> Optional[Dict[str, Any]]:
     return parsed
 
 
-def normalize_brief(parsed: Dict[str, Any], *, message_count: int, previous: Optional[Dict[str, Any]] = None) -> Dict[str, Any]:
+def normalize_brief(parsed: dict[str, Any], *, message_count: int, previous: Optional[dict[str, Any]] = None) -> dict[str, Any]:
     """Project a model update into v3, retaining tasks omitted from the update.
 
     Legacy completed outcomes remain for older consumers, never as invented tasks.
     Removed v1 decisions are ignored. Invalid task identity/graphs reject the update.
     """
-    def _strs(value: Any, cap: int) -> List[str]:
+    def _strs(value: Any, cap: int) -> list[str]:
         if not isinstance(value, list):
             return []
         out = [str(v).strip()[:140] for v in value if isinstance(v, (str, int, float)) and str(v).strip()]
@@ -330,8 +334,8 @@ def normalize_brief(parsed: Dict[str, Any], *, message_count: int, previous: Opt
 
 
 def _evidence_backed_completed(
-    brief: Dict[str, Any], evidence: str, *, previous: Optional[Dict[str, Any]] = None,
-) -> List[str]:
+    brief: dict[str, Any], evidence: str, *, previous: Optional[dict[str, Any]] = None,
+) -> list[str]:
     """Keep only compact outcomes with visible support in current evidence or an explicit prior carry-forward.
 
     This is intentionally conservative. A new paraphrase is useful only when several meaningful terms occur
@@ -353,7 +357,7 @@ def _evidence_backed_completed(
         "a", "an", "and", "are", "as", "at", "by", "for", "from", "in", "is", "it", "of", "on",
         "the", "to", "was", "were", "with", "this", "that", "user", "latest", "current",
     }
-    kept: List[str] = []
+    kept: list[str] = []
     for raw in brief["completed"]:
         item = str(raw).strip()
         if not item:
@@ -383,9 +387,9 @@ def _response_text(response: Any) -> str:
 
 
 def generate_brief(
-    previous: Optional[Dict[str, Any]], delta_messages: List[Any], *, message_count: int,
+    previous: Optional[dict[str, Any]], delta_messages: list[Any], *, message_count: int,
     main_runtime: Optional[dict] = None, timeout: Optional[float] = None,
-) -> Optional[Dict[str, Any]]:
+) -> Optional[dict[str, Any]]:
     """Return validated model updates; persistence merges omitted task history."""
     delta_text = _render_brief_input(delta_messages)
     if not delta_text.strip():
@@ -414,17 +418,19 @@ def generate_brief(
 
 
 def update_session_brief(
-    session_db: Any, session_id: str, delta_messages: List[Any], *, message_count: int,
+    persistence: PersistenceStore, session_id: str, delta_messages: list[Any], *, message_count: int,
     main_runtime: Optional[dict] = None, brief_callback: Optional[BriefCallback] = None,
     failure_callback: Optional[FailureCallback] = None, update_order: Optional[float] = None,
 ) -> None:
     """Thread body: read the previous brief, call the model, persist, notify. Never raises."""
+    session_id = SessionId(session_id)
     try:
-        previous = session_db.get_session_brief(session_id)
+        previous = persistence.sessions.get_brief(session_id)
         if previous and previous.get("version") != BRIEF_VERSION:
             # Recover compacted display history once, off the critical path.
             # Exclude Undo/Rewind rows; current live turns remain authoritative last.
-            history = session_db.get_messages(session_id, include_compacted=True, include_ancestors=True)
+            history = [row.as_wire_row() for row in persistence.messages.read_transcript(
+                session_id, TranscriptRead(view=TranscriptView.DISPLAY, include_lineage=True))]
             delta_messages = history + delta_messages
         timeout = _brief_config().get("timeout")
         brief = generate_brief(
@@ -435,12 +441,12 @@ def update_session_brief(
             return
         if update_order is not None:
             brief["updated_at"] = update_order
-        if not session_db.set_session_brief(session_id, brief):
+        if not persistence.sessions.set_brief(session_id, brief):
             logger.debug("Session brief write matched no row for %s", session_id)
             return
         if brief_callback is not None:
             # Persistence may merge history added while the auxiliary call was in flight.
-            stored = session_db.get_session_brief(session_id)
+            stored = persistence.sessions.get_brief(session_id)
             if stored is not None:
                 brief_callback(stored)
     except Exception as exc:
@@ -449,10 +455,10 @@ def update_session_brief(
             try:
                 failure_callback(TASK_NAME, exc)
             except Exception:
-                pass
+                logger.warning("Session brief failure callback failed for %s", session_id, exc_info=True)
 
 
-def _turns_since(messages: List[Any], previous: Optional[Dict[str, Any]]) -> List[Any]:
+def _turns_since(messages: list[Any], previous: Optional[dict[str, Any]]) -> list[Any]:
     """Messages appended after the previous brief's ``message_count``; whole transcript on the first brief.
 
     A count past the current length (compression shrank the list) falls back to the whole transcript so the
@@ -465,13 +471,13 @@ def _turns_since(messages: List[Any], previous: Optional[Dict[str, Any]]) -> Lis
     return list(messages[seen:])
 
 
-def maybe_update_brief(agent: Any, messages: List[Any]) -> Optional[threading.Thread]:
+def maybe_update_brief(agent: Any, messages: list[Any]) -> Optional[threading.Thread]:
     """Start the post-turn brief refresh for the main agent; None when skipped.
 
     Skipped for subagents, non-persisted runs, cron sessions and when the config disables it."""
-    session_db = getattr(agent, "_session_db", None)
+    persistence = agent_interface(agent)
     session_id = getattr(agent, "session_id", None)
-    if not session_db or not session_id or not getattr(agent, "_session_db_created", False):
+    if persistence is None or not session_id or not getattr(agent, "_session_db_created", False):
         return None
     if getattr(agent, "_persist_disabled", False) or int(getattr(agent, "_delegate_depth", 0) or 0) > 0:
         return None
@@ -480,7 +486,7 @@ def maybe_update_brief(agent: Any, messages: List[Any]) -> Optional[threading.Th
     if not brief_enabled():
         return None
     try:
-        previous = session_db.get_session_brief(session_id)
+        previous = persistence.sessions.get_brief(session_id)
     except Exception:
         logger.debug("Session brief read failed; rebuilding from the full transcript", exc_info=True)
         previous = None
@@ -506,7 +512,7 @@ def maybe_update_brief(agent: Any, messages: List[Any]) -> Optional[threading.Th
     from agent.memory_provider import spawn_context_thread
     thread = spawn_context_thread(
         update_session_brief, name="session-brief",
-        args=(session_db, session_id, [dict(m) if isinstance(m, dict) else m for m in evidence_messages]),
+        args=(persistence, session_id, [dict(m) if isinstance(m, dict) else m for m in evidence_messages]),
         kwargs=dict(
             message_count=len(messages), main_runtime=main_runtime, update_order=update_order,
             brief_callback=getattr(agent, "_on_session_brief", None),

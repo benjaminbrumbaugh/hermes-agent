@@ -13,6 +13,7 @@ from __future__ import annotations
 import argparse
 import concurrent.futures as cf
 import json
+import logging
 import os
 import re
 import statistics
@@ -26,6 +27,7 @@ REPO = Path(__file__).resolve().parents[2]
 CORPUS = REPO / "temp" / "session-brief-corpus"
 VARIANTS = REPO / "evals" / "session_brief" / "variants"
 MODEL = "stealth/space-bunny-alpha"
+logger = logging.getLogger(__name__)
 URL = "https://openrouter.ai/api/v1/chat/completions"
 
 SCHEMA = {
@@ -67,7 +69,7 @@ def chat(messages: list[dict[str, str]]) -> dict[str, Any]:
 def production_prompt() -> str:
     """The shipped prompt, extracted from the module source without importing it."""
     src = (REPO / "agent/session_brief.py").read_text(encoding="utf-8")
-    match = re.search(r'_SYSTEM_PROMPT = """(.*?)"""', src, re.S)
+    match = re.search(r'_SYSTEM_PROMPT = """(.*?)"""', src, re.DOTALL)
     if not match:
         raise SystemExit("could not extract _SYSTEM_PROMPT")
     return match.group(1).strip()
@@ -95,7 +97,7 @@ def transcript_tail(fixture: dict[str, Any], chars: int = 60_000) -> str:
 
 def parse(content: str) -> dict[str, Any] | None:
     raw = (content or "").strip()
-    fence = re.search(r"```(?:json)?\s*(\{.*?\})\s*```", raw, re.S)
+    fence = re.search(r"```(?:json)?\s*(\{.*?\})\s*```", raw, re.DOTALL)
     if fence:
         raw = fence.group(1)
     elif not raw.startswith("{"):
@@ -137,6 +139,7 @@ def run_one(fixture: dict[str, Any], prompts: dict[str, str]) -> dict[str, Any]:
             out[name] = {"brief": brief, "shape": shape(brief) if brief else None,
                          "latency_s": round(time.monotonic() - started, 1)}
         except Exception as exc:
+            logger.exception("Session brief variant %s failed for %s", name, fixture["fixture_id"])
             out[name] = {"error": repr(exc)[:200]}
     return out
 

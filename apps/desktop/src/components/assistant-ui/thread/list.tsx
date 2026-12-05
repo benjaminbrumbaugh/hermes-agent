@@ -47,6 +47,7 @@ import { MessageRenderBoundary } from '../message-render-boundary'
 import { PendingApprovalStack } from '../tool/approval'
 
 import { responseMessageRole, ResponseMessages } from './response-group'
+import { holdSessionSwitching } from './session-switching'
 import { resolveShowEarlierAction, shouldAutoShowEarlier, useTranscriptWindow } from './transcript-window'
 import { useMessagesBelow } from './use-messages-below'
 import { useStickyPromptClip } from './use-sticky-prompt-clip'
@@ -185,6 +186,9 @@ const BACKFILL_STEP = 290
 // re-arming forever.
 const PARKED_OFFSET_MAX_PAGES = 96
 
+// A reader parked this long has stopped scrolling past the composer; bring it back.
+const COMPOSER_UNDIM_AFTER_STALL_MS = 5000
+
 export const transcriptBackfillFrameCount = (
   firstPaint = FIRST_PAINT_BUDGET,
   step = BACKFILL_STEP,
@@ -301,6 +305,9 @@ interface ThreadMessageListProps {
   loadingIndicator?: ReactNode
   sessionId?: string | null
   sessionKey?: string | null
+  /** A routed session is still loading into this surface (the thread spinner
+   *  is up). Holds `data-session-switching` for that phase. */
+  sessionLoading?: boolean
   scrollProfile?: string
 }
 
@@ -439,6 +446,39 @@ export function liveTailStart(
   return Math.min(floor, Math.max(ceiling, start))
 }
 
+/**
+ * React identity of the row a message opens. A stored row's renderer id is
+ * built from its position in the page it was read from, so every newest-page
+ * re-read that slides the window hands every row in it a new id. Keyed by
+ * that id, each settled turn remounted the whole page: a remounted row is a
+ * new element with no remembered size, so an off-screen one drops to the
+ * contain-intrinsic-size placeholder, the transcript height jumps, and the
+ * scrollTop clamp reads as a scroll-up to use-stick-to-bottom (the view stops
+ * following). The durable row id is the same row in every page.
+ */
+export function transcriptRowKey(message: { id: string; metadata?: { custom?: Record<string, unknown> } }): string {
+  const rowId = message.metadata?.custom?.rowId
+
+  return typeof rowId === 'number' ? `row:${rowId}` : message.id
+}
+
+/**
+ * Per-message React keys, indexed like thread.messages. Two rendered messages
+ * can carry one durable row (hydration splits a stored row it renders in
+ * parts); the later copy keeps its own renderer id as its key.
+ */
+export function turnRowKeys(rowKeySignature: string, structuralSignature: string): string[] {
+  const seen = new Set<string>()
+  const ids = structuralSignature.split('\n').map(row => row.split(':')[1])
+
+  return rowKeySignature.split('\n').map((key, index) => {
+    const unique = seen.has(key) ? (ids[index] ?? key) : key
+    seen.add(unique)
+
+    return unique
+  })
+}
+
 interface TurnRowProps {
   components: ThreadMessageComponents
   group: MessageGroup
@@ -462,8 +502,13 @@ interface TurnRowProps {
 // ~650-730ms per open on a 1300-message session and ~100-200ms with this
 // on. contain-intrinsic-size keeps a placeholder height for never-rendered
 // turns (auto: remembered real size once rendered), so scrollbar/anchoring
-// stay stable. Sticky human bubbles are unaffected — their turn is rendered
-// whenever any part of it intersects the viewport.
+// stay stable. It sits on EVERY row, not only virtualized ones: the browser
+// records a remembered size only while the declaration is present, so a row
+// that gained it together with content-visibility (leaving the live tail
+// off screen) dropped to the 37.5rem placeholder, and the height change
+// clamped scrollTop into a scroll-up that stopped the follow. Sticky human
+// bubbles are unaffected — their turn is rendered whenever any part of it
+// intersects the viewport.
 //
 // The live tail (newest turns) is exempt: virtualizing a turn whose final
 // size hasn't been remembered yet snaps it to a stale height when it scrolls
@@ -472,8 +517,8 @@ const TurnRow = memo(function TurnRow({ components, group, resetKey, virtualized
   return (
     <div
       className={cn(
-        'flex min-w-0 flex-col gap-(--conversation-turn-gap) pb-(--conversation-turn-gap)',
-        virtualized && '[contain-intrinsic-size:auto_37.5rem] [content-visibility:auto]'
+        'flex min-w-0 flex-col gap-(--conversation-turn-gap) pb-(--conversation-turn-gap) [contain-intrinsic-size:auto_37.5rem]',
+        virtualized && '[content-visibility:auto]'
       )}
       data-slot="aui_message-group"
     >
@@ -500,7 +545,8 @@ const ThreadMessageListInner: FC<ThreadMessageListProps> = ({
   loadingIndicator,
   sessionId = null,
   scrollProfile,
-  sessionKey
+  sessionKey,
+  sessionLoading = false
 }) => {
   // TWO signatures, deliberately split. The STRUCTURAL one (ids/roles/count)
   // changes only when messages are added/removed/swapped — it keys the error
@@ -523,6 +569,7 @@ const ThreadMessageListInner: FC<ThreadMessageListProps> = ({
   // part-appends can't churn group identity (that would defeat the rows memo
   // below on every tick). Weights are folded in separately for the budget.
   const groups = useMemo(() => buildGroups(structuralSignature), [structuralSignature])
+  const rowKeySignature = useAuiState(s => s.thread.messages.map(transcriptRowKey).join('\n'))
   const renderEmpty = groups.length === 0 && Boolean(emptyPlaceholder)
 
   // use-stick-to-bottom owns scrollTop (single writer): follow while locked,
@@ -756,10 +803,33 @@ const ThreadMessageListInner: FC<ThreadMessageListProps> = ({
 
   const surfaceId = useComposerSurfaceId()
   const scrollSessionId = sessionId ?? surfaceId
-  useEffect(
-    () => publishThreadAtBottom(isAtBottom && !isHistorical, { paneVisible, sessionId: scrollSessionId }),
-    [isAtBottom, isHistorical, paneVisible, scrollSessionId]
-  )
+  useEffect(() => {
+    const atBottom = isAtBottom && !isHistorical
+    const publisher = { paneVisible, sessionId: scrollSessionId }
+    const el = scrollRef.current
+
+    publishThreadAtBottom(atBottom, publisher)
+
+    if (atBottom || !el) {
+      return
+    }
+
+    let timer = 0
+
+    const arm = () => {
+      publishThreadAtBottom(false, publisher)
+      clearTimeout(timer)
+      timer = window.setTimeout(() => publishThreadAtBottom(false, publisher, false), COMPOSER_UNDIM_AFTER_STALL_MS)
+    }
+
+    arm()
+    el.addEventListener('scroll', arm, { passive: true })
+
+    return () => {
+      clearTimeout(timer)
+      el.removeEventListener('scroll', arm)
+    }
+  }, [isAtBottom, isHistorical, paneVisible, scrollRef, scrollSessionId])
   useEffect(
     () => () => resetPublishedThreadScroll({ paneVisible, sessionId: scrollSessionId }),
     [paneVisible, scrollSessionId]
@@ -1055,6 +1125,9 @@ const ThreadMessageListInner: FC<ThreadMessageListProps> = ({
 
     applyRestoreRef.current()
     loadSettledRef.current = false
+    // The rows are in and about to be glued to their target: theme CSS may
+    // hide this phase (data-session-switching) so the jump never paints.
+    const releaseSwitching = holdSessionSwitching(el)
 
     // An anchor captured for the OUTGOING transcript must not be applied to
     // this one — a switch owns the position outright. The empty→non-empty
@@ -1090,6 +1163,8 @@ const ThreadMessageListInner: FC<ThreadMessageListProps> = ({
       // the old 90-frame ceiling was for slow async image loads. Cap at 15
       // frames to minimize the settle-loop racing markdown paint on every switch.
       if (stableFrames >= 2 || ++frame > 15) {
+        releaseSwitching()
+
         if (target.kind === 'bottom') {
           // Hand back to use-stick-to-bottom locked, so late async growth
           // (images, highlight) keeps following the bottom.
@@ -1153,6 +1228,7 @@ const ThreadMessageListInner: FC<ThreadMessageListProps> = ({
       applyRestoreRef.current = null
       resizeObserver.disconnect()
       cancelAnimationFrame(rafId)
+      releaseSwitching()
 
       if (loadSettledRef.current) {
         return
@@ -1232,6 +1308,7 @@ const ThreadMessageListInner: FC<ThreadMessageListProps> = ({
       el.removeEventListener('pointerdown', cancelRestore)
       el.removeEventListener('keydown', cancelRestore)
       cancelAnimationFrame(rafId)
+      releaseSwitching()
       record()
     }
   }, [
@@ -1244,6 +1321,16 @@ const ThreadMessageListInner: FC<ThreadMessageListProps> = ({
     sessionKey,
     stopScroll
   ])
+
+  // The load phase of a switch: the route names a session whose transcript
+  // has not arrived. The restore loop above takes over the marker when it does.
+  useLayoutEffect(() => {
+    if (!sessionLoading || !paneVisible) {
+      return
+    }
+
+    return holdSessionSwitching(scrollRef.current)
+  }, [paneVisible, scrollRef, sessionLoading])
 
   // A thread can mount with a run already active, without a runStart event.
   useEffect(() => {
@@ -1522,19 +1609,19 @@ const ThreadMessageListInner: FC<ThreadMessageListProps> = ({
   // changed (measured live: 865 wasted Block renders in one drag, walked to
   // "MessageRenderBoundary (children only)" by explain()). With it, React
   // bails out on element identity and a scroll flip re-renders nothing below.
-  const rows = useMemo(
-    () =>
-      visibleGroups.map((group, indexInVisible) => (
-        <TurnRow
-          components={components}
-          group={group}
-          key={group.id}
-          resetKey={structuralSignature}
-          virtualized={indexInVisible < tailStart}
-        />
-      )),
-    [visibleGroups, components, structuralSignature, tailStart]
-  )
+  const rows = useMemo(() => {
+    const rowKeys = turnRowKeys(rowKeySignature, structuralSignature)
+
+    return visibleGroups.map((group, indexInVisible) => (
+      <TurnRow
+        components={components}
+        group={group}
+        key={rowKeys[group.kind === 'turn' ? group.indices[0] : group.index] ?? group.id}
+        resetKey={structuralSignature}
+        virtualized={indexInVisible < tailStart}
+      />
+    ))
+  }, [visibleGroups, components, rowKeySignature, structuralSignature, tailStart])
 
   useMessagesBelow({ contentRef, scrollRef, isAtBottom, paneVisible, rows, sessionKey, sessionId: scrollSessionId })
   useStickyPromptClip({ contentRef, scrollRef, paneVisible, rows })

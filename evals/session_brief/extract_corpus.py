@@ -38,7 +38,7 @@ from typing import Any, Dict, Iterable, List, Optional
 REPO = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(REPO))
 
-from agent.context_compressor import _redact_compaction_text  # noqa: E402
+from agent.context_compressor import _redact_compaction_text
 
 SYNTH_MARKERS = (
     "[CONTEXT COMPACTION",
@@ -48,7 +48,7 @@ SYNTH_MARKERS = (
 )
 # Sources whose transcripts are a human talking to the agent; cron/tool/a2a sessions are not.
 HUMAN_SOURCES = {"desktop", "cli", "tui", "telegram", "discord", "slack"}
-HANDOFF_RE = re.compile(r"\[You\]|\?\s*$|let me know|should I|do you want|which (one|option)|confirm", re.I | re.M)
+HANDOFF_RE = re.compile(r"\[You\]|\?\s*$|let me know|should I|do you want|which (one|option)|confirm", re.IGNORECASE | re.MULTILINE)
 WORD_RE = re.compile(r"[a-z]{4,}")
 
 
@@ -58,8 +58,8 @@ def _conn(path: Path) -> sqlite3.Connection:
     return conn
 
 
-def _lineage(conn: sqlite3.Connection, root: str, children: Dict[str, List[str]]) -> List[str]:
-    chain: List[str] = []
+def _lineage(conn: sqlite3.Connection, root: str, children: dict[str, list[str]]) -> list[str]:
+    chain: list[str] = []
     frontier = [root]
     while frontier:
         sid = frontier.pop(0)
@@ -72,9 +72,9 @@ def _lineage(conn: sqlite3.Connection, root: str, children: Dict[str, List[str]]
     return chain
 
 
-def _messages(conn: sqlite3.Connection, chain: List[str]) -> List[Dict[str, Any]]:
+def _messages(conn: sqlite3.Connection, chain: list[str]) -> list[dict[str, Any]]:
     seen = set()
-    out: List[Dict[str, Any]] = []
+    out: list[dict[str, Any]] = []
     for sid in chain:
         for r in conn.execute("SELECT * FROM messages WHERE session_id=? ORDER BY id", (sid,)):
             content = r["content"] or ""
@@ -84,7 +84,7 @@ def _messages(conn: sqlite3.Connection, chain: List[str]) -> List[Dict[str, Any]
             if digest in seen:
                 continue
             seen.add(digest)
-            msg: Dict[str, Any] = {"role": r["role"], "content": _redact_compaction_text(content), "timestamp": r["timestamp"]}
+            msg: dict[str, Any] = {"role": r["role"], "content": _redact_compaction_text(content), "timestamp": r["timestamp"]}
             if r["tool_calls"]:
                 try:
                     calls = json.loads(r["tool_calls"])
@@ -103,7 +103,7 @@ def _messages(conn: sqlite3.Connection, chain: List[str]) -> List[Dict[str, Any]
     return out
 
 
-def _user_texts(messages: Iterable[Dict[str, Any]]) -> List[str]:
+def _user_texts(messages: Iterable[dict[str, Any]]) -> list[str]:
     texts = []
     for m in messages:
         if m.get("role") == "user" and isinstance(m.get("content"), str) and m["content"].strip():
@@ -118,10 +118,10 @@ def _overlap(a: str, b: str) -> float:
     return len(wa & wb) / min(len(wa), len(wb))
 
 
-def _bucket(messages: List[Dict[str, Any]], compressed: bool) -> List[str]:
+def _bucket(messages: list[dict[str, Any]], compressed: bool) -> list[str]:
     users = _user_texts(messages)
     turns = len(users)
-    buckets: List[str] = []
+    buckets: list[str] = []
     if compressed or turns > 120:
         buckets.append("long")
     elif turns > 20:
@@ -136,9 +136,9 @@ def _bucket(messages: List[Dict[str, Any]], compressed: bool) -> List[str]:
     return buckets
 
 
-def build(db: Path, out: Path, per_bucket: int, seed: int, min_turns: int, max_messages: int) -> Dict[str, int]:
+def build(db: Path, out: Path, per_bucket: int, seed: int, min_turns: int, max_messages: int) -> dict[str, int]:
     conn = _conn(db)
-    children: Dict[str, List[str]] = collections.defaultdict(list)
+    children: dict[str, list[str]] = collections.defaultdict(list)
     for r in conn.execute("SELECT id, parent_session_id FROM sessions WHERE parent_session_id IS NOT NULL"):
         children[r["parent_session_id"]].append(r["id"])
     roots = conn.execute(
@@ -146,7 +146,7 @@ def build(db: Path, out: Path, per_bucket: int, seed: int, min_turns: int, max_m
         "WHERE parent_session_id IS NULL AND message_count >= ? ORDER BY started_at", (min_turns,)
     ).fetchall()
 
-    candidates: Dict[str, List[Dict[str, Any]]] = collections.defaultdict(list)
+    candidates: dict[str, list[dict[str, Any]]] = collections.defaultdict(list)
     for row in roots:
         if (row["source"] or "") not in HUMAN_SOURCES:
             continue
@@ -173,8 +173,8 @@ def build(db: Path, out: Path, per_bucket: int, seed: int, min_turns: int, max_m
             candidates[bucket].append(fixture)
 
     rng = random.Random(seed)
-    chosen: Dict[str, Dict[str, Any]] = {}
-    counts: Dict[str, int] = {}
+    chosen: dict[str, dict[str, Any]] = {}
+    counts: dict[str, int] = {}
     for bucket, items in sorted(candidates.items()):
         rng.shuffle(items)
         picked = 0
@@ -197,7 +197,7 @@ def build(db: Path, out: Path, per_bucket: int, seed: int, min_turns: int, max_m
     return counts
 
 
-def main(argv: Optional[List[str]] = None) -> int:
+def main(argv: Optional[list[str]] = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument("--db", type=Path, required=True)
     parser.add_argument("--out", type=Path, default=REPO / "temp" / "session-brief-corpus")

@@ -3,6 +3,7 @@ import { afterEach, beforeEach, describe, expect, it } from 'vitest'
 import { createClientSessionState } from '@/lib/chat-runtime'
 import type { SessionInfo } from '@/types/hermes'
 
+import { $liveWorkRoster, setLiveWorkRosterSource } from './live-work-roster'
 import {
   $cronSessions,
   $messagingSessions,
@@ -36,8 +37,11 @@ describe('showsRunningArc', () => {
     expect(showsRunningArc('needs-input')).toBe(false)
   })
 
+  it('keeps the arc while subagents or background processes outlive the turn', () => {
+    expect(showsRunningArc('background')).toBe(true)
+  })
+
   it('leaves a session that is not running unmarked', () => {
-    expect(showsRunningArc('background')).toBe(false)
     expect(showsRunningArc('idle')).toBe(false)
     expect(showsRunningArc('unread')).toBe(false)
   })
@@ -54,8 +58,7 @@ describe('hasLiveTurn', () => {
     }
   })
 
-  it('excludes work that outlived the turn', () => {
-    expect(hasLiveTurn('background')).toBe(false)
+  it('excludes a finished session', () => {
     expect(hasLiveTurn('unread')).toBe(false)
   })
 })
@@ -80,6 +83,7 @@ describe('$delegatingSessionIds', () => {
     clearAllSessionStates()
     $subagentsBySession.set({})
     $sessions.set([])
+    $liveWorkRoster.set({})
   })
 
   it('claims the stored id while a subagent is running after the parent turn ended', () => {
@@ -188,6 +192,22 @@ describe('$delegatingSessionIds', () => {
       'runtime-new': [subagent('running', { updatedAt: 9_000 })]
     })
     expect($delegatedProgressBySessionId.get().root).toBeUndefined()
+    expect($delegatingSessionIds.get()).not.toContain('root')
+  })
+
+  it('clears stale detailed progress when a newer authoritative roster confirms idle', () => {
+    publishSessionState('runtime-1', { ...createClientSessionState('stored-1'), busy: false })
+    $subagentsBySession.set({ 'runtime-1': [subagent('running', { updatedAt: 100 })] })
+    expect($delegatedProgressBySessionId.get()['stored-1']?.activeCount).toBe(1)
+
+    setLiveWorkRosterSource('backend', [], 200, ['stored-1'])
+
+    expect($delegatingSessionIds.get()).not.toContain('stored-1')
+    expect($delegatedProgressBySessionId.get()['stored-1']).toBeUndefined()
+
+    $subagentsBySession.set({ 'runtime-1': [subagent('running', { updatedAt: 300 })] })
+    expect($delegatingSessionIds.get()).toContain('stored-1')
+    expect($delegatedProgressBySessionId.get()['stored-1']?.activeCount).toBe(1)
   })
 })
 

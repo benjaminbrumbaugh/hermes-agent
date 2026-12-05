@@ -14,11 +14,11 @@ from types import SimpleNamespace
 import pytest
 
 from hermes_cli import main as hermes_main
-import hermes_cli.main_web_build as main_web_build
-import hermes_cli.main_install_repair as main_install_repair
+from hermes_cli import main_web_build
+from hermes_cli import main_install_repair
 from hermes_cli import update_cmd
 
-def _make_head_pinned_side_effect(sha="abc123"):
+def _make_head_pinned_side_effect(sha="abc123" + "0" * 34):
     """Simulate a detached checkout pinned to ``sha``: HEAD never moves."""
 
     def side_effect(cmd, **kwargs):
@@ -29,6 +29,9 @@ def _make_head_pinned_side_effect(sha="abc123"):
 
         if "rev-list" in joined:
             return SimpleNamespace(returncode=0, stdout="3\n", stderr="")
+
+        if "rev-parse -q --verify" in joined:
+            return SimpleNamespace(returncode=0, stdout=f"{'def456' + '0' * 34}\n", stderr="")
 
         if joined.endswith("rev-parse HEAD"):
             return SimpleNamespace(returncode=0, stdout=f"{sha}\n", stderr="")
@@ -45,7 +48,17 @@ def _patch_update_deps(monkeypatch, tmp_path, run_side_effect):
     tests/hermes_cli/test_cmd_update.py).
     """
     monkeypatch.setattr(hermes_main.subprocess, "run", run_side_effect)
+    # Native macOS custody bypasses subprocess.run for owner-watched git.
+    from hermes_cli import update_custody
+
+    monkeypatch.setattr(
+        update_custody, "run_git",
+        lambda git_cmd, args, **kw: run_side_effect([*git_cmd, *args], **kw),
+    )
     monkeypatch.setattr(hermes_main, "PROJECT_ROOT", tmp_path)
+    # Deliberately select the fixture checkout on this interpreter, as a wrapper
+    # would: keep the real owning-install guard without retargeting to the host.
+    monkeypatch.setenv("PYTHONPATH", str(tmp_path))
     (tmp_path / ".git").mkdir()  # pass the "is a git repo" gate
     monkeypatch.setattr(
         hermes_main, "_resolve_update_branch", lambda args: "main"
@@ -109,3 +122,4 @@ def test_update_fails_loudly_when_head_pinned(monkeypatch, tmp_path, capsys):
     assert exc_info.value.code == 1
     out = capsys.readouterr().out
     assert "✓ Code updated!" not in out
+    assert "Code did not move — update was a no-op." in out

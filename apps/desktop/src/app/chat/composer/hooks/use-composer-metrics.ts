@@ -10,6 +10,7 @@ import {
   THREAD_SETTLED_CLEARANCE_VAR
 } from '@/app/chat/surface-vars'
 import { useResizeObserver } from '@/hooks/use-resize-observer'
+import { hostHas } from '@/lib/host-capabilities'
 
 import {
   COMPOSER_COMPACT_PILL_PX,
@@ -35,19 +36,51 @@ export interface ComposerFit {
   foldVoice: boolean
   minimal: boolean
   tight: boolean
+  singleColumn: boolean
 }
 
-const ROOMY: ComposerFit = { compactPill: false, foldVoice: false, minimal: false, tight: false }
+const ROOMY: ComposerFit = { compactPill: false, foldVoice: false, minimal: false, tight: false, singleColumn: false }
 
-const fitForWidth = (width: number): ComposerFit => ({
-  compactPill: width < COMPOSER_COMPACT_PILL_PX,
-  foldVoice: width < COMPOSER_FOLD_VOICE_PX,
-  minimal: width < COMPOSER_MINIMAL_PX,
-  tight: width < COMPOSER_STACK_BREAKPOINT_PX
-})
+const fitForWidth = (width: number, controlSize: number): ComposerFit => {
+  const growth = Math.max(0, controlSize - 24)
+
+  return {
+    compactPill: width < COMPOSER_COMPACT_PILL_PX + growth * 5,
+    foldVoice: width < COMPOSER_FOLD_VOICE_PX + growth * 5,
+    minimal: width < COMPOSER_MINIMAL_PX + growth * 3,
+    tight: width < COMPOSER_STACK_BREAKPOINT_PX + growth * 5,
+    // Two buttons + gap + surface padding + border. At the 80px pane floor
+    // touch controls keep their hit size by occupying separate rows.
+    singleColumn: width < controlSize * 2 + 24
+  }
+}
 
 const sameFit = (a: ComposerFit, b: ComposerFit) =>
-  a.compactPill === b.compactPill && a.foldVoice === b.foldVoice && a.minimal === b.minimal && a.tight === b.tight
+  a.compactPill === b.compactPill &&
+  a.foldVoice === b.foldVoice &&
+  a.minimal === b.minimal &&
+  a.tight === b.tight &&
+  a.singleColumn === b.singleColumn
+
+// The compact controls the collapse stages were sized for.
+const DESKTOP_CONTROL_PX = 24
+
+/** Collapse stages for a composer `width` wide. The browser host's touch layout
+ *  grows the controls to 44px (styles.css), so it budgets the live
+ *  `--composer-control-size` token and splits into one column below two
+ *  targets. Native Desktop keeps the compact stages and the row, as on main. */
+function composerFit(composer: HTMLElement, width: number): ComposerFit {
+  if (!hostHas('touchSizedControls')) {
+    return { ...fitForWidth(width, DESKTOP_CONTROL_PX), singleColumn: false }
+  }
+
+  const token = getComputedStyle(composer).getPropertyValue('--composer-control-size').trim()
+
+  const size =
+    parseFloat(token) * (token.endsWith('rem') ? parseFloat(getComputedStyle(document.documentElement).fontSize) : 1)
+
+  return fitForWidth(width, Number.isFinite(size) ? size : DESKTOP_CONTROL_PX)
+}
 
 interface UseComposerMetricsResult extends ComposerFit {
   stacked: boolean
@@ -128,6 +161,39 @@ export function useComposerMetrics({
   const surfaceKeyRef = useRef(surfaceKey)
   surfaceKeyRef.current = surfaceKey
 
+  const syncDockHeight = useCallback((composer: HTMLElement, height: number, startedRun: boolean) => {
+    if (height > 0) {
+      const bucket = Math.round(height / 8) * 8
+
+      if (bucket !== lastBucketedHeightRef.current) {
+        lastBucketedHeightRef.current = bucket
+        setSurfaceVar(composer, COMPOSER_HEIGHT_VAR, `${bucket}px`)
+      }
+
+      // The in-flow status stack can be almost half a viewport tall. Keep the
+      // largest dock reached by this run. If transient status UI disappears
+      // before the terminal running=false render, publish that maximum
+      // immediately: otherwise the active layout contracts first and settlement
+      // reintroduces the old maximum as an inverse scroll jump.
+      const previousRunningDockHeight = lastRunningDockHeightRef.current
+
+      if (runningRef.current) {
+        lastRunningDockHeightRef.current = Math.max(previousRunningDockHeight, bucket)
+      }
+
+      const clearanceFloor = runningRef.current
+        ? !startedRun && bucket < previousRunningDockHeight
+          ? previousRunningDockHeight
+          : 0
+        : lastRunningDockHeightRef.current
+
+      if (clearanceFloor !== lastSettledClearanceRef.current) {
+        lastSettledClearanceRef.current = clearanceFloor
+        setSurfaceVar(composer, THREAD_SETTLED_CLEARANCE_VAR, `${clearanceFloor}px`)
+      }
+    }
+  }, [])
+
   const syncComposerMetrics = useCallback(() => {
     const composer = composerRef.current
     // The dock is the full docked footprint — strips, status stack, composer —
@@ -157,7 +223,7 @@ export function useComposerMetrics({
     const surfaceHeight = composerSurfaceRef.current?.getBoundingClientRect().height
 
     if (width > 0) {
-      const nextFit = fitForWidth(width)
+      const nextFit = composerFit(composer, width)
 
       if (!sameFit(nextFit, lastFitRef.current)) {
         lastFitRef.current = nextFit
@@ -191,36 +257,7 @@ export function useComposerMetrics({
       return
     }
 
-    if (height > 0) {
-      const bucket = Math.round(height / 8) * 8
-
-      if (bucket !== lastBucketedHeightRef.current) {
-        lastBucketedHeightRef.current = bucket
-        setSurfaceVar(composer, COMPOSER_HEIGHT_VAR, `${bucket}px`)
-      }
-
-      // The in-flow status stack can be almost half a viewport tall. Keep the
-      // largest dock reached by this run. If transient status UI disappears
-      // before the terminal running=false render, publish that maximum
-      // immediately: otherwise the active layout contracts first and settlement
-      // reintroduces the old maximum as an inverse scroll jump.
-      const previousRunningDockHeight = lastRunningDockHeightRef.current
-
-      if (runningRef.current) {
-        lastRunningDockHeightRef.current = Math.max(previousRunningDockHeight, bucket)
-      }
-
-      const clearanceFloor = runningRef.current
-        ? !startedRun && bucket < previousRunningDockHeight
-          ? previousRunningDockHeight
-          : 0
-        : lastRunningDockHeightRef.current
-
-      if (clearanceFloor !== lastSettledClearanceRef.current) {
-        lastSettledClearanceRef.current = clearanceFloor
-        setSurfaceVar(composer, THREAD_SETTLED_CLEARANCE_VAR, `${clearanceFloor}px`)
-      }
-    }
+    syncDockHeight(composer, height, startedRun)
 
     if (surfaceHeight && surfaceHeight > 0) {
       const bucket = Math.round(surfaceHeight / 8) * 8
@@ -230,7 +267,7 @@ export function useComposerMetrics({
         setSurfaceVar(composer, COMPOSER_SURFACE_HEIGHT_VAR, `${bucket}px`)
       }
     }
-  }, [composerDockRef, composerRef, composerSurfaceRef, editorRef])
+  }, [composerDockRef, composerRef, composerSurfaceRef, editorRef, syncDockHeight])
 
   useResizeObserver(syncComposerMetrics, composerDockRef, composerRef, composerSurfaceRef, editorRef)
 
@@ -307,6 +344,7 @@ export function useComposerMetrics({
     foldVoice: fit.foldVoice || fit.minimal,
     minimal: fit.minimal,
     stacked: expanded || fit.tight,
-    tight: fit.tight
+    tight: fit.tight,
+    singleColumn: fit.singleColumn
   }
 }
