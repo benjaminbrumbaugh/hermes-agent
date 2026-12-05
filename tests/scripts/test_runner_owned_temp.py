@@ -4,6 +4,7 @@ from __future__ import annotations
 import json
 import os
 import subprocess
+import sys
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -108,7 +109,114 @@ def test_explicit_allocation_inside_native_home_fails_closed(tmp_path, monkeypat
         suite_conftest._pytest_disk_temp_root(tmp_path)
 
 
-def test_real_attempts_have_distinct_owned_temp_roots(tmp_path, monkeypatch):
+@pytest.mark.parametrize("source", [
+    "equals", "separated", "ini-short", "ini-long", "discovered", "config", "argfile",
+    "terminator", "argfile-terminator", "config-terminator",
+    "disable-direct", "disable-ini", "disable-config", "disable-argfile",
+    "disable-terminator", "disable-argfile-terminator", "disable-config-terminator",
+])
+@pytest.mark.parametrize("inside", [True, False], ids=["shared-inside", "escape-outside"])
+def test_real_runner_confines_effective_basetemp(tmp_path, source, inside):
+    root = tmp_path / "owned"
+    root.mkdir()
+    override = (root if inside else tmp_path) / "shared"
+    override.mkdir()
+    sentinel = override / "caller-data"
+    sentinel.write_text("must survive")
+    reached = [tmp_path / f"pytest-reached-{i}" for i in range(2)]
+    probes = []
+    for i, marker in enumerate(reached):
+        probe = tmp_path / f"test_basetemp_probe_{i}.py"
+        probe.write_text(
+            "import json, os, tempfile\nfrom pathlib import Path\n"
+            "def test_probe(tmp_path):\n"
+            f"    Path({str(marker)!r}).write_text(json.dumps([str(tmp_path), "
+            "os.environ['PYTEST_DEBUG_TEMPROOT'], tempfile.gettempdir()]))\n"
+        )
+        probes.append(str(probe))
+    env = os.environ.copy()
+    env.update(PYTEST_DEBUG_TEMPROOT=str(root), TMPDIR=str(root), HERMES_PYTHON=sys.executable)
+    repo = Path(runner.__file__).resolve().parents[1]
+    option = f"--basetemp={override}"
+    disable = []
+    if source.startswith("disable-"):
+        # Pytest, not the runner, resolves the disable from every supported source.
+        disable = ["-pno:scripts.run_tests_launch"]
+        source = source.removeprefix("disable-")
+        if source == "ini":
+            source = "ini-short"
+    addopts = " ".join([*disable, option])
+
+    def config_arguments():
+        config = tmp_path / "pytest.ini"
+        config.write_text("[pytest]\naddopts = " + addopts + (
+            " --\n" if source == "config-terminator" else "\n"
+        ))
+        return ["-c", str(config)] if source == "config" else []
+
+    def argfile_arguments():
+        argfile = tmp_path / "pytest-args.txt"
+        argfile.write_text("\n".join([*disable, option]) + ("\n--\n" if source == "argfile-terminator" else "\n"))
+        return [f"@{argfile}"]
+
+    argument_builders = {
+        "equals": lambda: [*disable, option],
+        "direct": lambda: [*disable, option],
+        "separated": lambda: ["--basetemp", str(override)],
+        "ini-short": lambda: ["-o", f"addopts={addopts}"],
+        "ini-long": lambda: [f"--override-ini=addopts={addopts}"],
+        "discovered": config_arguments,
+        "config": config_arguments,
+        "config-terminator": config_arguments,
+        "argfile": argfile_arguments,
+        "argfile-terminator": argfile_arguments,
+        "terminator": lambda: [*disable, option, "--"],
+    }
+    basetemp = argument_builders[source]()
+    result = subprocess.run(
+        [str(repo / "scripts/run_tests.sh"), "-j", "2", "--file-retries", "0",
+         *probes, "--", *([] if source == "config-terminator" else ["-q"]), *basetemp],
+        cwd=repo, env=env, capture_output=True, text=True, timeout=60, check=False,
+    )
+    output = result.stdout + result.stderr
+    assert sentinel.exists(), output
+    assert sentinel.read_text() == "must survive"
+    assert result.returncode == 0, output
+    facts = [json.loads(marker.read_text()) for marker in reached]
+    assert len({attempt for _, attempt, _ in facts}) == 2
+    for fixture, attempt, actual in facts:
+        assert Path(attempt).parent == root
+        assert Path(fixture).is_relative_to(attempt)
+        assert actual == attempt
+        assert not Path(attempt).exists()
+    assert sorted(p.name for p in root.iterdir()) == (["shared"] if inside else [])
+
+
+@pytest.mark.parametrize("value", [None, ""])
+def test_real_basetemp_passthrough_without_explicit_allocation(tmp_path, monkeypatch, value):
+    root = tmp_path / "attempts"
+    root.mkdir()
+    monkeypatch.setattr(runner, "_runner_scratch_root", lambda: str(root))
+    if value is None:
+        monkeypatch.delenv("PYTEST_DEBUG_TEMPROOT", raising=False)
+    else:
+        monkeypatch.setenv("PYTEST_DEBUG_TEMPROOT", value)
+    override = tmp_path / "explicit-basetemp"
+    out = tmp_path / "fixture-path"
+    probe = tmp_path / "test_basetemp_control.py"
+    probe.write_text(
+        "from pathlib import Path\n"
+        "def test_probe(tmp_path):\n"
+        f"    Path({str(out)!r}).write_text(str(tmp_path))\n"
+    )
+    result = runner._run_one_file_once(probe, ["-q", f"--basetemp={override}"], tmp_path, 30)
+    assert result[1] == 0, result[2]
+    assert Path(out.read_text()).parent == override
+    assert list(root.iterdir()) == []
+
+
+@pytest.mark.parametrize("retry", [False, True], ids=["root-alone", "retry-with-addopts"])
+def test_real_attempts_have_distinct_owned_temp_roots(tmp_path, monkeypatch, retry):
     # A nested project temp directory must not discover its enclosing repository.
     subprocess.run(["git", "init", "--quiet", str(tmp_path)], check=True, capture_output=True)
     root = tmp_path / "owned"
@@ -128,10 +236,25 @@ def test_real_attempts_have_distinct_owned_temp_roots(tmp_path, monkeypatch):
         f"    with Path({str(out)!r}).open('a') as f:\n"
         "        f.write(json.dumps([os.environ['PYTEST_DEBUG_TEMPROOT'], "
         "os.environ['TMPDIR'], tempfile.gettempdir(), str(tmp_path)]) + '\\n')\n"
+        + (f"    assert len(Path({str(out)!r}).read_text().splitlines()) == 2\n" if retry else "")
     )
-    for _ in range(2):
-        result = runner._run_one_file_once(probe, ["-q"], tmp_path, 30)
+    # Canonical launches run from the checkout, even for outside-tree probes.
+    repo = Path(runner.__file__).resolve().parents[1]
+    if retry:
+        shared = tmp_path / "shared"
+        shared.mkdir()
+        sentinel = shared / "caller-data"
+        sentinel.write_text("must survive")
+        result = runner._run_one_file(
+            probe, ["-q", "-o", f"addopts=--basetemp={shared}"], repo, 30, retries=1,
+        )
         assert result[1] == 0, result[2]
+        assert "FLAKY" in result[2]
+        assert sentinel.read_text() == "must survive"
+    else:
+        for _ in range(2):
+            result = runner._run_one_file_once(probe, ["-q"], repo, 30)
+            assert result[1] == 0, result[2]
     facts = [json.loads(line) for line in out.read_text().splitlines()]
     assert len(facts) == 2 and facts[0][0] != facts[1][0]
     for temproot, tmpdir, actual, fixture in facts:

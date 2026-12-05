@@ -9,14 +9,17 @@ from __future__ import annotations
 
 import sqlite3
 import uuid
+from contextlib import closing
 from datetime import datetime
 
 import pytest
 
 from persistence.sqlite._holder import StoreHolder
-from persistence.sqlite.admin._lost_and_found import _is_session_id, map_lost_and_found_rows
+from persistence.sqlite.admin import SQLiteStoreAdmin
+from persistence.sqlite.admin._lost_and_found import _is_session_id, find_sqlite3_cli, map_lost_and_found_rows
 from persistence.sqlite.admin._recovery import _quoted_columns, _table_columns
 from persistence.sqlite.conversation._store.sessions import create_session
+from tests.hermes_cli.test_session_recovery import _btree_leaf_pages
 
 # Exactly as the minting sites build them.
 CRON_ID = "cron_0b36145ae5c7_20260626_100059"
@@ -78,6 +81,80 @@ def _map_as_salvage(tmp_path, columns: list[str], rows: list[tuple]) -> dict:
         dest.close()
 
 
+# Shipped fork DDL: d90c35f9e9:hermes_state_common.py, unchanged at ecbf99da1c.
+# In particular runtime_revision/generation, transcript_revision and prompt_cache_clock
+# had NOT shipped on that fork. Keep this fixture independent of the recovery history.
+_FORK_SESSIONS_SQL = """
+CREATE TABLE sessions (
+    id TEXT PRIMARY KEY,
+    source TEXT NOT NULL,
+    created_source TEXT,
+    user_id TEXT,
+    session_key TEXT,
+    chat_id TEXT,
+    chat_type TEXT,
+    thread_id TEXT,
+    display_name TEXT,
+    origin_json TEXT,
+    expiry_finalized INTEGER DEFAULT 0,
+    model TEXT,
+    model_config TEXT,
+    system_prompt TEXT,
+    system_prompt_hash TEXT,
+    parent_session_id TEXT,
+    started_at REAL NOT NULL,
+    ended_at REAL,
+    end_reason TEXT,
+    message_count INTEGER DEFAULT 0,
+    tool_call_count INTEGER DEFAULT 0,
+    input_tokens INTEGER DEFAULT 0,
+    output_tokens INTEGER DEFAULT 0,
+    cache_read_tokens INTEGER DEFAULT 0,
+    cache_write_tokens INTEGER DEFAULT 0,
+    reasoning_tokens INTEGER DEFAULT 0,
+    cwd TEXT,
+    git_branch TEXT,
+    git_repo_root TEXT,
+    git_metadata_generation INTEGER NOT NULL DEFAULT 0,
+    billing_provider TEXT,
+    billing_base_url TEXT,
+    billing_mode TEXT,
+    estimated_cost_usd REAL,
+    actual_cost_usd REAL,
+    cost_status TEXT,
+    cost_source TEXT,
+    pricing_version TEXT,
+    title TEXT,
+    title_source TEXT,
+    last_activity_at REAL,
+    last_activity_description TEXT,
+    last_activity_provenance TEXT,
+    api_call_count INTEGER DEFAULT 0,
+    handoff_state TEXT,
+    handoff_platform TEXT,
+    handoff_error TEXT,
+    compression_failure_cooldown_until REAL,
+    compression_failure_error TEXT,
+    compression_fallback_streak INTEGER NOT NULL DEFAULT 0,
+    compression_ineffective_count INTEGER NOT NULL DEFAULT 0,
+    compression_recovery_deadline REAL,
+    compression_overload_streak INTEGER NOT NULL DEFAULT 0,
+    brief_json TEXT,
+    profile_name TEXT,
+    transport_profile TEXT,
+    rewind_count INTEGER NOT NULL DEFAULT 0,
+    archived INTEGER NOT NULL DEFAULT 0,
+    auto_archived INTEGER NOT NULL DEFAULT 0,
+    pinned INTEGER NOT NULL DEFAULT 0,
+    hidden INTEGER NOT NULL DEFAULT 0,
+    last_read_at REAL,
+    tool_names TEXT,
+    FOREIGN KEY (parent_session_id) REFERENCES sessions(id),
+    FOREIGN KEY (system_prompt_hash) REFERENCES system_prompts(hash)
+);
+"""
+
+
 @pytest.fixture
 def store(tmp_path):
     """A real post-upgrade store; the factory seeds sessions through the backend's session create."""
@@ -112,3 +189,75 @@ def test_layout_inference_survives_every_derived_id_shape(store, tmp_path) -> No
     assert report["mapped"]["sessions"] == len(rows)
     assert report["unrecognized_layout_rows"] == 0
     assert report["inferred_layouts"]["sessions"][str(len(columns))] == columns
+
+
+@pytest.mark.skipif(find_sqlite3_cli() is None, reason="sqlite3 CLI with sqlite_dbpage not on PATH")
+@pytest.mark.parametrize("add_brief", [False, True], ids=["fork-created", "fork-upgraded"])
+@pytest.mark.parametrize("integrated", [False, True], ids=["shipped", "integrated"])
+def test_brief_bearing_fork_layouts_preserve_every_cell(store, tmp_path, add_brief, integrated):
+    """Real CREATE/ALTER orders survive salvage, before and after the upstream merge."""
+    add, bulk, connect = store
+    bulk(20)
+    add(CRON_ID)
+    with closing(connect()) as template, template:
+        template.execute(
+            "UPDATE sessions SET brief_json=?, profile_name=?, transport_profile=?, "
+            "compression_overload_streak=3, rewind_count=2",
+            ('{"goal":"retain brief","status":"working"}', "work", "default"),
+        )
+        template_columns, template_rows = _sessions_rows(template)
+    path = tmp_path / "fork.db"
+    with closing(sqlite3.connect(path)) as conn, conn:
+        # d90c35f9e9^ has precisely this declaration without brief_json. Its
+        # upgrade appends brief_json, unlike a store created at d90c35f9e9.
+        conn.executescript(_FORK_SESSIONS_SQL.replace("    brief_json TEXT,\n", "")
+                           if add_brief else _FORK_SESSIONS_SQL)
+        if add_brief:
+            conn.execute("ALTER TABLE sessions ADD COLUMN brief_json TEXT")
+        columns = _table_columns(conn, "sessions")
+        positions = [template_columns.index(c) for c in columns]
+        conn.executemany(
+            f"INSERT INTO sessions ({_quoted_columns(columns)[0]}) VALUES ({','.join('?' for _ in columns)})",
+            [tuple(row[i] for i in positions) for row in template_rows],
+        )
+    if integrated:
+        # Exercise the actual reconciler, not a hand-authored modern add order.
+        StoreHolder(path).close()
+    with closing(sqlite3.connect(path)) as conn, conn:
+        columns, rows = _sessions_rows(conn)
+    # Also recover the real on-disk records through sqlite3 .recover, with the
+    # schema physically unreadable, rather than relying only on SELECT's padded
+    # representation of rows written before ALTER TABLE.
+    with closing(sqlite3.connect(path, isolation_level=None)) as conn:
+        conn.execute("PRAGMA wal_checkpoint(TRUNCATE)")
+        conn.execute("PRAGMA journal_mode=DELETE")
+    # Erase sqlite_master's cells, not only its header: .recover can otherwise
+    # recover the declaration and bypass layout inference via direct_table_rows.
+    page_size, schema_leaves = _btree_leaf_pages(path, 1)
+    damaged = bytearray(path.read_bytes())
+    for page in {1, *schema_leaves}:
+        start, end = (page - 1) * page_size, page * page_size
+        start += 100 if page == 1 else 0  # preserve the SQLite file header
+        damaged[start:end] = bytes(end - start)
+    path.write_bytes(damaged)
+    before = path.read_bytes()
+    output = tmp_path / "page-recovered.db"
+    recovery = SQLiteStoreAdmin.recover_transcripts(path, output, allow_partial=True)
+    assert recovery["mode"] == "lost_and_found_salvage"
+    assert recovery["lost_and_found"]["unrecognized_layout_rows"] == 0
+    assert recovery["lost_and_found"]["mapped"]["sessions"] == len(rows)
+    assert recovery["lost_and_found"]["direct_table_rows"].get("sessions", 0) == 0
+    assert path.read_bytes() == before
+    with closing(sqlite3.connect(output)) as recovered:
+        actual = recovered.execute(f"SELECT {_quoted_columns(columns)[0]} FROM sessions").fetchall()
+    assert sorted(actual) == sorted(rows)
+
+    # SELECT materializes appended defaults for old short records; exercise
+    # that full-width representation too, retaining exact inferred-column checks.
+    report = _map_as_salvage(tmp_path, columns, rows)
+    assert report["mapped"]["sessions"] == len(rows)
+    assert report["unrecognized_layout_rows"] == 0
+    assert report["inferred_layouts"]["sessions"][str(len(columns))] == columns
+    with closing(sqlite3.connect(tmp_path / "mapped.db")) as recovered:
+        actual = recovered.execute(f"SELECT {_quoted_columns(columns)[0]} FROM sessions").fetchall()
+    assert sorted(actual) == sorted(rows)

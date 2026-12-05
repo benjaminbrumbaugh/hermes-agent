@@ -159,6 +159,7 @@ def completion(tmp_path, monkeypatch):
                     from hermes_cli import gateway_migrate
                     from hermes_cli import macos_tcc_anchor
                     from hermes_cli import source_build
+                    from hermes_cli import update_launch_files
                     from hermes_cli.update_inventory import UpdatePlan, RuntimeRecord
                     from pm.package import Runner
                     import pm
@@ -193,6 +194,15 @@ def completion(tmp_path, monkeypatch):
                             json.dumps(kwargs['had_desktop_app_before_update']), encoding='utf-8')
                         return maintenance(**kwargs)
                     update._run_post_update_maintenance = maintain
+                    # Fail before launch-file refresh can discover any host service.
+                    # The refresh catches ordinary failures, so retain a witness too.
+                    def refuse_launch_discovery():
+                        (root / 'host-launch-discovery').write_text('unexpected discovery')
+                        raise RuntimeError('completion fixture reached host launch discovery')
+                    update_launch_files._refreshers = refuse_launch_discovery
+                    # The completion owns this machine-wide boundary separately from fleet restart.
+                    update_launch_files.refresh_launch_files = lambda: (
+                        root / 'launch-files-refreshed').write_text('fixture boundary')
                     # Ancillary system changes are not the acceptance target.
                     macos_tcc_anchor.ensure_tcc_anchor = lambda: None
                     maint._print_post_update_notices_and_self_heals = lambda: None
@@ -432,6 +442,16 @@ def _pnpm_graph(source):
     _put(source, "web/vite.config.ts", "export default {};\n")
     _put(source, "web/public/favicon.ico", "prepared icon input")
     return node
+
+
+@pytest.mark.platforms("posix")
+def test_completion_launch_refresh_does_not_discover_host_services(completion):
+    source, _home, _request, _context, _result, run = completion
+    _pnpm_graph(source)
+    child = run()
+    assert child.returncode == 0, child.stdout + child.stderr
+    assert not (source / "host-launch-discovery").exists(), "unseamed launch-file refresh discovered host services"
+    assert (source / "launch-files-refreshed").is_file(), "completion must still reach the launch-file boundary"
 
 
 @pytest.mark.platforms("posix")

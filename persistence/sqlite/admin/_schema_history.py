@@ -15,7 +15,9 @@ source of truth for that: the declared order of every table as first shipped
 declaration (``events``). Replaying the events reproduces every historical
 declared order, and every physical layout a real store can have is some
 prefix chain over those snapshots (created at snapshot ``i``, then each later
-upgrade appending the columns it had not seen yet).
+upgrade appending the columns it had not seen yet). Explicit ``forks`` retain
+release lineages that diverged before receiving main's later columns together
+at a merge; they do not reorder or replace main's recorded events.
 
 ``tests/persistence_sqlite/admin/test_lost_and_found_parity.py`` asserts the replay ends
 at the current ``SCHEMA_SQL``. When that test fails you added or moved a
@@ -41,6 +43,9 @@ class _TableHistory:
     # is what the ordering test checks, so an event appended out of order
     # (or inserted mid-list "to keep dates sorted") fails loudly.
     events: tuple[tuple[str, tuple[Edit, ...]], ...]
+    # (fork-after event, rejoin event, fork edits). A fork release can ship
+    # columns before main does; do not move main events to pretend otherwise.
+    forks: tuple[tuple[int, int, tuple[Edit, ...]], ...] = ()
 
 
 def _apply(columns: list[str], edits: Sequence[Edit]) -> None:
@@ -87,6 +92,24 @@ def reachable_physical_layouts(
     """
 
     snapshots = declared_snapshots(table)
+    paths = [snapshots]
+    for fork_after, rejoin, edits in SCHEMA_HISTORY[table].forks:
+        columns = list(snapshots[fork_after])
+        _apply(columns, edits)
+        paths.append(snapshots[:fork_after + 1] + [tuple(columns)] + snapshots[rejoin:])
+    yielded: set[tuple[str, ...]] = set()
+    for path in paths:
+        for layout in _reachable_layouts(path, accept):
+            if layout not in yielded:
+                yielded.add(layout)
+                yield layout
+
+
+def _reachable_layouts(
+    snapshots: Sequence[tuple[str, ...]],
+    accept: Optional[Callable[[tuple[str, ...], int], bool]],
+) -> Iterator[tuple[str, ...]]:
+    """Replay one release lineage, retaining the same cell-driven pruning."""
     seen: dict[tuple[str, ...], int] = {}
     frontier: list[tuple[tuple[str, ...], int]] = []
     for index, snapshot in enumerate(snapshots):
@@ -217,7 +240,12 @@ SCHEMA_HISTORY: dict[str, _TableHistory] = {
         ('32 2026-10-18T10:11Z 1fc1999769', (('+', 'transcript_revision', 'tool_names'),)),
         # Last prompt-cache event (agent/prompt_cache_clock.py), JSON; written with the token batch.
         ('33 2026-11-15T12:00Z feat/prompt-cache-clock', (('+', 'prompt_cache_clock', 'transcript_revision'),)),
+        ('34 2026-11-29T00:19Z 25e152f57b', (('+', 'brief_json', 'compression_overload_streak'),)),
         ),
+        # d90c35f9e9 (2026-09-30), still the DDL at forkbase ecbf99da1c:
+        # forked after event 30, before runtime/transcript/cache-clock columns.
+        # The fork first received those together at merge 25e152f57b (event 34).
+        forks=((30, 34, (('+', 'brief_json', 'compression_overload_streak'),)),),
     ),
     "messages": _TableHistory(
         base=(

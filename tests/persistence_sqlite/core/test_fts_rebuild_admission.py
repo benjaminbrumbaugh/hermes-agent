@@ -18,6 +18,7 @@ prove nothing.
 
 import contextlib
 import errno
+import selectors
 import subprocess
 import sqlite3
 import sys
@@ -45,7 +46,11 @@ lock_path = pathlib.Path({lock!r})
 handle = lock_path.open("a+b")
 fcntl.flock(handle.fileno(), fcntl.LOCK_EX)
 print("locked", flush=True)
-time.sleep({hold})
+hold_seconds = {hold!r}
+if hold_seconds is None:
+    sys.stdin.read()
+else:
+    time.sleep(hold_seconds)
 """
 
 
@@ -54,20 +59,35 @@ def _lock_file(db_path: Path) -> Path:
 
 
 @contextlib.contextmanager
-def _rebuild_lock_held_by_other_process(db_path: Path, hold_seconds: float = 30.0):
-    """Hold the FTS rebuild authority for *db_path* in a real child process."""
+def _rebuild_lock_held_by_other_process(
+    db_path: Path, hold_seconds: float | None = None
+):
+    """Hold real authority until context exit, or an explicit finite duration."""
     script = _HOLD_LOCK_SCRIPT.format(
         lock=str(_lock_file(db_path)), hold=hold_seconds
     )
     proc = subprocess.Popen(
-        [sys.executable, "-c", script], stdout=subprocess.PIPE, text=True
+        [sys.executable, "-c", script],
+        stdin=subprocess.PIPE,
+        stdout=subprocess.PIPE,
+        text=True,
     )
     try:
-        assert proc.stdout.readline().strip() == "locked"
+        with selectors.DefaultSelector() as ready:
+            ready.register(proc.stdout, selectors.EVENT_READ)
+            assert ready.select(timeout=10), "lock holder did not become ready"
+            assert proc.stdout.readline().strip() == "locked"
         yield proc
     finally:
-        proc.kill()
-        proc.wait(timeout=10)
+        try:
+            proc.stdin.close()
+            try:
+                proc.wait(timeout=10)
+            except subprocess.TimeoutExpired:
+                proc.kill()
+                proc.wait(timeout=10)
+        finally:
+            proc.stdout.close()
 
 
 def _fts_docsize_count(db_path: Path) -> int:
@@ -125,6 +145,28 @@ def db(tmp_path):
         pass
 
 
+class TestLockHolderFixtureLifetime:
+    def test_default_holder_lasts_until_context_release(self, tmp_path):
+        db_path = tmp_path / "state.db"
+        with _rebuild_lock_held_by_other_process(db_path) as proc:
+            with state_common.fts_rebuild_admission(
+                db_path, timeout_seconds=0
+            ) as admitted:
+                assert admitted is False
+            # The context, not the former 30-second lifetime, owns release.
+            with pytest.raises(subprocess.TimeoutExpired):
+                proc.wait(timeout=31)
+            with state_common.fts_rebuild_admission(
+                db_path, timeout_seconds=0
+            ) as admitted:
+                assert admitted is False
+        assert proc.returncode == 0
+        with state_common.fts_rebuild_admission(
+            db_path, timeout_seconds=0
+        ) as admitted:
+            assert admitted is True
+
+
 class TestRebuildFtsAdmission:
     def test_rebuild_defers_while_another_process_holds_authority(
         self, db, fast_timeout
@@ -136,7 +178,7 @@ class TestRebuildFtsAdmission:
     def test_rebuild_proceeds_after_holder_releases(self, db, fast_timeout):
         with _rebuild_lock_held_by_other_process(db.db_path):
             assert rebuild_fts(db) == 0
-        # Holder killed on context exit → kernel drops the flock → the next
+        # Context exit closes the release pipe → kernel drops the flock → the next
         # caller acquires the authority and the rebuild really runs.
         assert rebuild_fts(db) >= 1
 

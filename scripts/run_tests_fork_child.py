@@ -27,7 +27,10 @@ import sys
 import tempfile
 
 
-def run(*, argv: list[str], cwd: str, env: dict[str, str], sys_path: list[str], out_path: str) -> None:
+def run(
+    *, argv: list[str], cwd: str, env: dict[str, str], sys_path: list[str], out_path: str,
+    basetemp: str | None = None,
+) -> None:
     """Run ``pytest.main(argv[1:])`` as ``python -m pytest`` would, then exit with its code."""
     # First, before anything can spawn: a session of our own, so the runner's
     # killpg(pid) takes out every process this file starts and nothing else.
@@ -46,11 +49,11 @@ def run(*, argv: list[str], cwd: str, env: dict[str, str], sys_path: list[str], 
     sys.argv[:] = argv
     _become_main_process()
 
-    import pytest
+    from scripts.run_tests_launch import _pytest_main
 
     # multiprocessing's fork-server child runs atexit handlers on the way out,
     # as a real interpreter exit would; sys.exit carries pytest's code.
-    sys.exit(int(pytest.main(argv[1:])))
+    sys.exit(_pytest_main(argv[1:], basetemp))
 
 
 def _become_main_process() -> None:

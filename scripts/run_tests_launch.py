@@ -4,7 +4,7 @@
 on a timeout. The process has the subprocess.Popen surface the runner uses:
 ``pid``, ``returncode``, ``communicate(timeout)`` and ``kill()``.
 
-* By default it is a fresh ``python -m pytest <file>`` in a session of its own.
+* By default it is a fresh programmatic pytest child in a session of its own.
 * With HERMES_TEST_FORKSERVER=1 on Linux it is a child of one multiprocessing
   fork server, which imports pytest and the common third-party modules once
   for the whole run (see run_tests_fork_child for what each child resets).
@@ -101,14 +101,18 @@ def forked_exit_status(proc, timeout: float | None) -> int | None:
 class _ForkedPytest:
     """The subprocess.Popen surface the runner uses, for a fork-server child."""
 
-    def __init__(self, server: _ForkServer, argv: list[str], repo_root: Path, env: dict[str, str], scratch_dir: str):
+    def __init__(
+        self, server: _ForkServer, argv: list[str], repo_root: Path, env: dict[str, str],
+        scratch_dir: str, basetemp: str | None,
+    ):
         from scripts import run_tests_fork_child
 
         fd, self._out = tempfile.mkstemp(prefix="o-", dir=scratch_dir)
         os.close(fd)
         self._proc = server.ctx.Process(
             target=run_tests_fork_child.run,
-            kwargs=dict(argv=argv, cwd=str(repo_root), env=env, sys_path=server.sys_path, out_path=self._out),
+            kwargs=dict(argv=argv, cwd=str(repo_root), env=env, sys_path=server.sys_path,
+                        out_path=self._out, basetemp=basetemp),
         )
         try:
             start_forked(self._proc)
@@ -140,8 +144,25 @@ class _ForkedPytest:
             pass
 
 
+def _pytest_main(args: list[str], basetemp: str | None) -> int:
+    """Child-only entrypoint; ownership is an unnamed object, not a -p plugin.
+
+    Let pytest parse every option source, then bind the private basetemp before
+    its temp factory is created. The parent launcher remains stdlib-only.
+    """
+    import pytest
+
+    class OwnedBasetemp:
+        @pytest.hookimpl(tryfirst=True)
+        def pytest_configure(self, config):
+            config.option.basetemp = basetemp
+
+    return int(pytest.main(args, plugins=[OwnedBasetemp()] if basetemp else []))
+
+
 def start_pytest(
     file: Path, pytest_args: list[str], repo_root: Path, env: dict[str, str], scratch_dir: str,
+    basetemp: str | None = None,
 ) -> tuple[Any, int | None]:
     """Start ``python -m pytest <file> <pytest_args>``; return it and its process group.
 
@@ -152,13 +173,13 @@ def start_pytest(
     # The first files copied os.environ before the knob was popped; no test sees it.
     env.pop("HERMES_TEST_FORKSERVER", None)
     if server is not None:
-        proc = _ForkedPytest(server, [server.argv0, str(file), *pytest_args], repo_root, env, scratch_dir)
+        proc = _ForkedPytest(server, [server.argv0, str(file), *pytest_args], repo_root, env, scratch_dir, basetemp)
         # The child's first act is setsid(), so its pid is its group. Never ask
         # getpgid here: until setsid runs it reports the fork server's group,
         # which is the runner's own.
         return proc, proc.pid
     proc = subprocess.Popen(
-        [sys.executable, "-m", "pytest", str(file), *pytest_args],
+        [sys.executable, str(Path(__file__).resolve()), basetemp or "", str(file), *pytest_args],
         cwd=repo_root,
         stdout=subprocess.PIPE,
         stderr=subprocess.STDOUT,
@@ -180,3 +201,14 @@ def start_pytest(
         return proc, os.getpgid(proc.pid)
     except (ProcessLookupError, PermissionError):
         return proc, None
+
+
+if __name__ == "__main__":
+    # Match python -m pytest, including multiprocessing's grandchild bootstrap.
+    sys.path[0] = os.getcwd()
+    import pytest.__main__
+
+    owned_basetemp = sys.argv.pop(1) or None
+    sys.argv[0] = str(Path(pytest.__file__).with_name("__main__.py"))
+    sys.modules["__main__"] = sys.modules["__mp_main__"] = pytest.__main__
+    sys.exit(_pytest_main(sys.argv[1:], owned_basetemp))

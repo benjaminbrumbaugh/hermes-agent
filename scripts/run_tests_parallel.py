@@ -109,7 +109,10 @@ def _runner_scratch_root() -> str:
     a short, non-hidden path if the suite needs sockets/search. We never sweep caller entries:
     age is not liveness. Each attempt still gets a fresh r-* child, removed after it exits;
     the caller retains responsibility for interrupted attempts and the allocation itself.
-    Empty/unset selects the default; an invalid explicit root fails without a fallback.
+    With this opt-in, pytest's effective basetemp (including config/addopts/@files)
+    is overridden with an attempt-private child before its temp factory is created;
+    conflicting paths are not rejected or accessed. Empty/unset keeps legacy option
+    passthrough and selects the default; an invalid explicit root fails without fallback.
     """
     explicit = os.environ.get("PYTEST_DEBUG_TEMPROOT")
     if explicit:
@@ -677,6 +680,8 @@ def _run_one_file_once(
     # needs. The parent deletes the root after the attempt.
     env = os.environ.copy()
     temproot = tempfile.mkdtemp(prefix="r-", dir=_runner_scratch_root())
+    # Pass ownership out of band: pytest options cannot disable its authority.
+    basetemp = str(Path(temproot) / "pytest") if env.get("PYTEST_DEBUG_TEMPROOT") else None
     env["PYTEST_DEBUG_TEMPROOT"] = temproot
     # Every tempfile.* call inside the test process lands in the same per-run root, so the
     # parent's cleanup of ``temproot`` removes them too instead of leaving them in /tmp.
@@ -685,7 +690,7 @@ def _run_one_file_once(
     env["GIT_CEILING_DIRECTORIES"] = temproot
 
     subproc_start = time.monotonic()
-    proc, pgid = start_pytest(file, pytest_args, repo_root, env, _runner_scratch_root())
+    proc, pgid = start_pytest(file, pytest_args, repo_root, env, _runner_scratch_root(), basetemp)
 
     try:
         output, _ = proc.communicate(timeout=file_timeout)

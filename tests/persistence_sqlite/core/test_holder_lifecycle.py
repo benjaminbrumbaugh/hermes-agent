@@ -156,37 +156,49 @@ class TestReadBarrierOnALoopThread:
         assert not holder._token_queue and not holder._token_writer_busy
 
 
-def _hold_write_lock(path, hold_s, started):
-    conn = sqlite3.connect(str(path), timeout=1.0, isolation_level=None)
+def _hold_write_lock(path, release, started, errors):
     try:
-        conn.execute("BEGIN IMMEDIATE")
-        started.set()
-        time.sleep(hold_s)  # health: allow HX013 -- the sibling holding the write lock this long is the contention under test
-        conn.execute("COMMIT")
-    finally:
-        conn.close()
+        with closing(sqlite3.connect(str(path), timeout=1.0, isolation_level=None)) as conn:
+            conn.execute("BEGIN IMMEDIATE")
+            started.set()
+            # A teardown watchdog, not an assumed wall-time bound on SQLite's busy handler.
+            assert release.wait(30.0), "the test never released the sibling write lock"
+            conn.execute("COMMIT")
+    except Exception as exc:
+        errors.append(exc)
 
 
 class TestWriteLockReplay:
     def test_write_replays_until_a_sibling_releases_the_lock(self, holder, db_path, monkeypatch):
         retries = []
+        release = threading.Event()
+        errors = []
         original = holder._sleep_before_write_retry
 
         def counting(deadline, patience_s):
+            if not retries:
+                assert not release.is_set(), "the sibling released before a real retry boundary"
             retries.append(patience_s)
-            return original(deadline, patience_s)
+            retry = original(deadline, patience_s)
+            assert retry, "routine write patience expired before the first retry"
+            release.set()
+            return retry
 
         monkeypatch.setattr(holder, "_sleep_before_write_retry", counting)
         started = threading.Event()
-        # Held past the writer connection's 1s busy timeout, so BEGIN IMMEDIATE fails and is retried.
-        sibling = threading.Thread(target=_hold_write_lock, args=(db_path, 1.3, started))
+        # Keep the real lock until SQLite returns BUSY and the holder permits a retry.
+        sibling = threading.Thread(target=_hold_write_lock, args=(db_path, release, started, errors))
         sibling.start()
         try:
             assert started.wait(5.0)
             holder.set_meta("k", "after-sibling")
         finally:
+            release.set()
             sibling.join(10.0)
+            assert not sibling.is_alive()
+            assert not errors, errors
         assert retries, "the locked BEGIN IMMEDIATE was not retried"
+        assert all(patience == holder._WRITE_PATIENCE_S for patience in retries)
         assert holder.get_meta("k") == "after-sibling"
 
     def test_callback_raising_busy_is_rolled_back_and_replayed(self, holder):
@@ -204,17 +216,25 @@ class TestWriteLockReplay:
 
     def test_exhausted_patience_raises_the_locked_error(self, holder, db_path):
         started = threading.Event()
-        sibling = threading.Thread(target=_hold_write_lock, args=(db_path, 1.5, started))
+        release = threading.Event()
+        errors = []
+        sibling = threading.Thread(target=_hold_write_lock, args=(db_path, release, started, errors))
         sibling.start()
         try:
             assert started.wait(5.0)
             with pytest.raises(sqlite3.OperationalError) as excinfo:
                 holder._write_sql("INSERT INTO state_meta (key, value) VALUES ('k', 'v')", patience_s=0.05)
+            assert not release.is_set(), "the sibling must hold the lock through the error"
         finally:
+            release.set()
             sibling.join(10.0)
+            assert not sibling.is_alive()
+            assert not errors, errors
         text = str(excinfo.value)
         assert text.startswith("database is locked (another Hermes process held the state.db write lock")
         assert "the database itself is healthy" in text
+        assert isinstance(excinfo.value.__cause__, sqlite3.OperationalError)
+        assert excinfo.value.__cause__.sqlite_errorcode == sqlite3.SQLITE_BUSY
         assert holder.get_meta("k") is None
 
 

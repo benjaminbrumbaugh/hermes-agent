@@ -21,6 +21,7 @@ the real cause instead of reading like disk damage.
 import sqlite3
 import threading
 import time
+from contextlib import closing
 
 import pytest
 
@@ -40,6 +41,18 @@ def _hold_write_lock(db_path, hold_s, started_evt):
         conn.execute("COMMIT")
     finally:
         conn.close()
+
+
+def _hold_write_lock_until_released(db_path, release, started, errors):
+    try:
+        with closing(sqlite3.connect(str(db_path), timeout=1.0, isolation_level=None)) as conn:
+            conn.execute("BEGIN IMMEDIATE")
+            started.set()
+            # Only a failed-test watchdog may release this lock before the operation finishes.
+            assert release.wait(30.0), "the test never released the sibling write lock"
+            conn.execute("COMMIT")
+    except Exception as exc:
+        errors.append(exc)
 
 
 @pytest.fixture
@@ -90,20 +103,28 @@ class TestTranscriptWritePatience:
         monkeypatch.setattr(StoreHolder, "_WRITE_PATIENCE_S", 0.2)
 
         started = threading.Event()
+        release = threading.Event()
+        errors = []
         holder = threading.Thread(
-            target=_hold_write_lock, args=(db.db_path, 2.0, started)
+            target=_hold_write_lock_until_released, args=(db.db_path, release, started, errors)
         )
         holder.start()
         try:
             assert started.wait(5.0)
             with pytest.raises(sqlite3.OperationalError) as excinfo:
                 db.set_meta("k", "v")  # routine write, short patience
+            assert not release.is_set(), "the sibling must hold the lock through the error"
         finally:
+            release.set()
             holder.join(timeout=10.0)
-        assert not holder.is_alive()
+            assert not holder.is_alive()
+            assert not errors, errors
         text = str(excinfo.value)
         assert "another Hermes process" in text
         assert "healthy" in text
+        assert isinstance(excinfo.value.__cause__, sqlite3.OperationalError)
+        assert excinfo.value.__cause__.sqlite_errorcode == sqlite3.SQLITE_BUSY
+        assert db.get_meta("k") is None
 
     def test_write_succeeds_immediately_when_uncontended(self, db):
         """Patience must cost nothing when there is no contention."""

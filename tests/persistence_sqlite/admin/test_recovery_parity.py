@@ -4,7 +4,9 @@ into its own output, and the reports and the recovered databases are compared.""
 from __future__ import annotations
 
 import sqlite3
+import uuid
 from contextlib import closing
+from datetime import UTC, datetime
 from pathlib import Path
 
 import pytest
@@ -45,15 +47,42 @@ def _source_state(source: Path) -> tuple:
     return tuple((p.name, _sha256(p), p.stat().st_mtime_ns) for p in sorted(source.parent.glob(source.name + "*")))
 
 
+def _fresh_destination_identity(database: dict, started: datetime, finished: datetime) -> tuple[str, str]:
+    """Validate freshly minted identity; normalize only its three generated values."""
+    meta = dict(database["rows"]["state_meta"])
+    instance = meta["store_instance_id"]
+    generation = meta["db_file_generation"]
+    assert str(uuid.UUID(instance)) == instance and uuid.UUID(instance).version == 4
+    assert uuid.UUID(generation).hex == generation and uuid.UUID(generation).version == 4
+    created = datetime.fromisoformat(meta["store_created_at_utc"])
+    assert created.utcoffset() == UTC.utcoffset(created)
+    assert started <= created <= finished
+    generated = {"store_instance_id", "db_file_generation", "store_created_at_utc"}
+    database["rows"]["state_meta"] = [
+        (key, "<destination-generated>" if key in generated else value)
+        for key, value in database["rows"]["state_meta"]
+    ]
+    return instance, generation
+
+
 def _assert_same_recovery(tmp_path: Path, source: Path, **kwargs) -> dict:
     """Recover ``source`` through both paths; return the admin report after asserting it matches."""
     before = _source_state(source)
     legacy_out, admin_out = tmp_path / "out" / "legacy.db", tmp_path / "out" / "admin.db"
     legacy_out.parent.mkdir(exist_ok=True)
+    legacy_started = datetime.now(UTC)
     legacy = recover_session_database(source, legacy_out, **kwargs)
+    legacy_finished = admin_started = datetime.now(UTC)
     admin = SQLiteStoreAdmin.recover_transcripts(source, admin_out, **kwargs)
+    admin_finished = datetime.now(UTC)
     assert _normalized(admin, admin_out) == _normalized(legacy, legacy_out)
-    assert _database(admin_out) == _database(legacy_out)
+    admin_db, legacy_db = _database(admin_out), _database(legacy_out)
+    if admin.get("mode") == "lost_and_found_salvage":
+        legacy_identity = _fresh_destination_identity(legacy_db, legacy_started, legacy_finished)
+        admin_identity = _fresh_destination_identity(admin_db, admin_started, admin_finished)
+        assert admin_identity[0] != legacy_identity[0]
+        assert admin_identity[1] != legacy_identity[1]
+    assert admin_db == legacy_db
     assert _source_state(source) == before
     return admin
 

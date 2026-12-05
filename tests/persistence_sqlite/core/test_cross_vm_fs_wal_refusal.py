@@ -29,6 +29,7 @@ SPACE_VIRTIOFS = "615 25 0:55 / /mnt/my\\040share rw,relatime - virtiofs share r
 
 
 class TestDetectCrossVmFs:
+    @pytest.mark.platforms("linux")
     @pytest.mark.parametrize("path,expected", [
         ("/data/agent", True),          # fuse.virtiofs bind mount
         ("/mnt/host/db", True),         # 9p bind mount
@@ -40,6 +41,15 @@ class TestDetectCrossVmFs:
     def test_only_virtiofs_and_9p_mounts_are_flagged(self, tmp_path, path, expected):
         mi = _mountinfo(tmp_path, [ROOT_EXT4, BIND_VIRTIOFS, BIND_9P, NESTED_EXT4, SPACE_VIRTIOFS])
         assert _detect_cross_vm_fs(path, mountinfo_path=mi) is expected
+
+    @pytest.mark.platforms("not linux")
+    def test_non_linux_does_not_read_linux_mountinfo(self, monkeypatch):
+        # A foreign mountinfo must not make the native non-Linux detector flag a path.
+        def unexpected_open(*args, **kwargs):
+            pytest.fail("the non-Linux detector must return before reading mountinfo")
+
+        monkeypatch.setattr("builtins.open", unexpected_open)
+        assert _detect_cross_vm_fs("/data/agent", mountinfo_path="unused-mountinfo") is False
 
     @pytest.mark.parametrize("fstype", [
         "ext4", "xfs", "btrfs", "zfs", "tmpfs", "overlay", "nfs", "nfs4", "cifs", "fuse.sshfs", "apfs", "f2fs",
