@@ -91,6 +91,23 @@ All messages use OpenAI-compatible format internally:
 
 Reasoning content (from models that support extended thinking) is stored in `assistant_msg["reasoning"]` and optionally displayed via the `reasoning_callback`.
 
+### Provider-refusal awareness
+
+When a turn returns `failure_reason: content_policy_blocked`, the shared turn
+boundary stages a fixed execution-status notice for the next turn on that same
+agent. It uses the existing one-shot user-context note channel, not the cached
+system prompt. The notice identifies the non-retryable refusal, warns that earlier
+actions may already have run and must be verified before repeating them, and
+directs the agent not to retry the refused request or route around safety checks.
+Provider error text and the refused request are not copied into this notice.
+
+This makes a subsequent permitted turn aware of the failure rather than leaving
+it visible only in a client's error card. It does not make another model call,
+trigger an automatic continuation, change provider/fallback configuration, or
+explain the provider's private classification. The pending notice is in-memory
+agent state: it is not a durable failure ledger and does not survive rebuilding
+the agent before the next turn.
+
 ### Message Alternation Rules
 
 The agent loop enforces strict message role alternation:

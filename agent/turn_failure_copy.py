@@ -49,6 +49,29 @@ def stamp_failure(result: dict[str, Any], reason: str, retryable: bool) -> dict[
     return result
 
 
+def stage_provider_refusal_notice(agent: Any, result: Any) -> None:
+    """Carry a safe failure receipt to the next turn, not just the client's error card.
+
+    Reuse the one-shot user-context channel; do not replay provider detail, mutate
+    history/system prompts, initiate a retry, or change the configured route.
+    """
+    if not isinstance(result, dict) or result.get("completed") is True or (
+        result.get("failure_reason") != FailoverReason.content_policy_blocked.value
+    ):
+        return
+    note = (
+        "[Hermes execution status: content_policy_blocked; retryable=false]\n"
+        "The previous turn ended because the model provider's safety filter refused a request. "
+        "This is not successful completion or a tool failure. Do not retry the refused request "
+        "or route around safety checks. Earlier actions may already have run; verify their "
+        "effects before repeating them. Continue only independent permitted work; otherwise "
+        "report the blocked objective. The exact reason for the provider's decision is unknown."
+    )
+    prior = getattr(agent, "_gateway_turn_context_notes", "") or ""
+    if note not in prior:
+        agent._gateway_turn_context_notes = f"{prior}\n\n{note}" if prior else note
+
+
 # ---- failed-turn transcript boundary ----------------------------------------------------------
 # The Hermes-authored assistant row that closes a durable turn which ended without one. A
 # transcript boundary, NOT the model's answer: no provider/model error or refusal detail is
