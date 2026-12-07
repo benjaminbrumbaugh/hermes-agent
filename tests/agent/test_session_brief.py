@@ -6,28 +6,21 @@ from types import SimpleNamespace
 import pytest
 
 from agent import session_brief
+from persistence.conversation.sessions import NewSession
+
+pytest_plugins = ("tests._fixtures.native_compaction_store",)
 
 
-class _FakeDB:
-    def __init__(self, previous=None):
-        self.previous = previous
-        self.written = []
-
-    def get_session_brief(self, session_id):
-        return self.previous
-
-    def get_messages(self, session_id, **kwargs):
-        return []
-
-    def set_session_brief(self, session_id, brief):
-        self.written.append((session_id, brief))
-        self.previous = brief
-        return True
+@pytest.fixture
+def db(tmp_path, native_store):
+    store = native_store(tmp_path / "state.db")
+    store.sessions.create(NewSession("s1", "tui"))
+    return store
 
 
 def _agent(db, **overrides):
     base = dict(
-        _session_db=db, session_id="s1", _session_db_created=True, _persist_disabled=False,
+        persistence=db, _session_db=db, session_id="s1", _session_db_created=True, _persist_disabled=False,
         _delegate_depth=0, platform="tui", model="m", provider="p", base_url=None, api_key=None,
         api_mode=None, _on_session_brief=None, _emit_auxiliary_failure=None,
     )
@@ -140,43 +133,45 @@ def test_model_evidence_excludes_runtime_user_scaffolding():
     assert "The requested link is not ready." in evidence
 
 
-def test_update_persists_and_notifies(monkeypatch):
+def test_update_persists_and_notifies(monkeypatch, db):
     reply = SimpleNamespace(choices=[SimpleNamespace(message=SimpleNamespace(content=json.dumps(
         {"goal": "g", "status": "s", "completed": [], "blockers": ["needs key"], "decisions": []})))])
     monkeypatch.setattr(session_brief, "call_llm", lambda **kw: reply)
-    monkeypatch.setattr(session_brief, "_brief_config", lambda: {})
-    db = _FakeDB(previous=None)
+    monkeypatch.setattr(session_brief, "_brief_config", dict)
     seen = []
     session_brief.update_session_brief(db, "s1", _messages(1), message_count=2, brief_callback=seen.append)
-    assert db.written and db.written[0][1]["blockers"] == ["needs key"]
-    assert seen == [db.written[0][1]]
+    stored = db.sessions.get_brief("s1")
+    assert stored and stored["blockers"] == ["needs key"]
+    assert seen == [stored]
 
 
 @pytest.mark.parametrize("override", [
     {"_delegate_depth": 1}, {"_persist_disabled": True}, {"platform": "cron"}, {"_session_db_created": False},
 ])
-def test_guards_skip_without_spawning(monkeypatch, override):
+def test_guards_skip_without_spawning(monkeypatch, override, db):
     monkeypatch.setattr(session_brief, "brief_enabled", lambda: True)
     spawned = []
     monkeypatch.setattr("agent.memory_provider.spawn_context_thread",
                         lambda *a, **k: spawned.append(k) or threading.Thread(target=lambda: None))
-    assert session_brief.maybe_update_brief(_agent(_FakeDB(), **override), _messages(1)) is None
+    assert session_brief.maybe_update_brief(_agent(db, **override), _messages(1)) is None
     assert spawned == []
 
 
-def test_no_new_user_turn_since_previous_brief_skips(monkeypatch):
+def test_no_new_user_turn_since_previous_brief_skips(monkeypatch, db):
     monkeypatch.setattr(session_brief, "brief_enabled", lambda: True)
     messages = _messages(2)
-    assert session_brief.maybe_update_brief(_agent(_FakeDB(previous={"message_count": 4})), messages) is None
+    assert db.sessions.set_brief("s1", {"message_count": 4})
+    assert session_brief.maybe_update_brief(_agent(db), messages) is None
 
 
-def test_synthetic_only_delta_cannot_promote_a_historical_request(monkeypatch):
+def test_synthetic_only_delta_cannot_promote_a_historical_request(monkeypatch, db):
     monkeypatch.setattr(session_brief, "brief_enabled", lambda: True)
     messages = _messages(1) + [
         {"role": "user", "content": "[ASYNC DELEGATION BATCH COMPLETE] background result"},
         {"role": "assistant", "content": "The background result is ready."},
     ]
-    assert session_brief.maybe_update_brief(_agent(_FakeDB(previous={"message_count": 2})), messages) is None
+    assert db.sessions.set_brief("s1", {"message_count": 2})
+    assert session_brief.maybe_update_brief(_agent(db), messages) is None
 
 
 def test_genuine_steer_pivot_is_the_latest_direct_request():
@@ -192,7 +187,7 @@ def test_genuine_steer_pivot_is_the_latest_direct_request():
     assert "ignore this" not in evidence
 
 
-def test_long_followup_history_keeps_the_original_named_subject(monkeypatch):
+def test_long_followup_history_keeps_the_original_named_subject(monkeypatch, db):
     """Older subject-setting requests must survive the bounded follow-up window."""
     monkeypatch.setattr(session_brief, "brief_enabled", lambda: True)
     topic = "Investigate bidirectional communication between the Gas City Mayor and Hermes."
@@ -201,20 +196,26 @@ def test_long_followup_history_keeps_the_original_named_subject(monkeypatch):
     messages += [{"role": "user", "content": "Check in"}, {"role": "assistant", "content": "Mayor reply pending."}]
     previous = dict(version=session_brief.BRIEF_VERSION, goal="Check in", tasks=[], message_count=len(messages) - 2)
     captured = []
-    monkeypatch.setattr(session_brief, "update_session_brief", lambda _db, _id, evidence, **_kw: captured.append(evidence))
-    thread = session_brief.maybe_update_brief(_agent(_FakeDB(previous)), messages)
+    reply = SimpleNamespace(choices=[SimpleNamespace(message=SimpleNamespace(content=json.dumps(
+        {"goal": "Check Mayor to Hermes bridge", "status": "Mayor reply pending", "tasks": [], "blockers": []})))])
+    monkeypatch.setattr(session_brief, "_brief_config", dict)
+    monkeypatch.setattr(session_brief, "call_llm", lambda **kw: captured.append(kw["messages"]) or reply)
+    assert db.sessions.set_brief("s1", previous)
+    thread = session_brief.maybe_update_brief(_agent(db), messages)
     assert thread is not None
     thread.join(10)
-    evidence = session_brief._render_brief_input(captured[0])
+    assert not thread.is_alive()
+    evidence = captured[0][1]["content"]
+    assert db.sessions.get_brief("s1")["message_count"] == len(messages)
     assert topic in evidence
     assert "[LATEST DIRECT USER TURN]: Check in" in evidence
     assert evidence.count("[USER TURN ") <= 14
 
 
-def test_legacy_refresh_keeps_historical_outcomes_separate_from_current_evidence(monkeypatch):
+def test_legacy_refresh_keeps_historical_outcomes_separate_from_current_evidence(monkeypatch, db):
     """Observe the real auxiliary-call input, not a canned model's topic choice."""
     monkeypatch.setattr(session_brief, "brief_enabled", lambda: True)
-    monkeypatch.setattr(session_brief, "_brief_config", lambda: {})
+    monkeypatch.setattr(session_brief, "_brief_config", dict)
     captured = []
     reply = SimpleNamespace(choices=[SimpleNamespace(message=SimpleNamespace(content=json.dumps(
         {"goal": "g", "status": "s", "completed": [], "blockers": []})))])
@@ -228,7 +229,7 @@ def test_legacy_refresh_keeps_historical_outcomes_separate_from_current_evidence
         {"role": "user", "content": "Check in on them"},
         {"role": "assistant", "content": "SDK callbacks active; Mayor follow-up pending."},
     ]
-    db = _FakeDB(previous={"goal": "Check-in on them", "message_count": 4})
+    assert db.sessions.set_brief("s1", {"goal": "Check-in on them", "message_count": 4})
     thread = session_brief.maybe_update_brief(_agent(db), messages)
     assert thread is not None
     thread.join(10)
@@ -241,29 +242,28 @@ def test_legacy_refresh_keeps_historical_outcomes_separate_from_current_evidence
     assert "[LATEST ASSISTANT TURN]: SDK callbacks active; Mayor follow-up pending." in evidence
     assert "OLD TOOL" not in evidence
     assert "FAKE GOAL" not in evidence
-    assert db.written[0][1]["message_count"] == len(messages)
+    assert db.sessions.get_brief("s1")["message_count"] == len(messages)
 
 
-def test_e2e_completed_turn_writes_a_readable_brief(monkeypatch, tmp_path):
-    """Real AIAgent + real SessionDB under a temp HERMES_HOME; only the auxiliary model reply is stubbed.
-    Proves finalize_turn -> maybe_update_brief -> sessions.brief_json -> get_session_brief, with the
+def test_e2e_completed_turn_writes_a_readable_brief(monkeypatch, tmp_path, native_store):
+    """Real AIAgent + native persistence under a temp HERMES_HOME; only the auxiliary model reply is stubbed.
+    Proves finalize_turn -> maybe_update_brief -> sessions.brief_json -> sessions.get_brief, with the
     ``enabled`` flag read through the parsed config."""
     import os
     from unittest.mock import patch
 
-    from hermes_state import SessionDB
     from agent.turn_finalizer import finalize_turn
 
     home = tmp_path / "home"
     home.mkdir()
     monkeypatch.setenv("HERMES_HOME", str(home))
     (home / "config.yaml").write_text("auxiliary:\n  session_brief:\n    enabled: true\n")
-    db = SessionDB(home / "state.db")
-    db.create_session("s-e2e", "tui")
+    db = native_store(home / "state.db")
+    db.sessions.create(NewSession("s-e2e", "tui"))
     with patch.dict(os.environ, {"OPENROUTER_API_KEY": "test-key"}):
         from run_agent import AIAgent
         agent = AIAgent(api_key="test-key", base_url="https://openrouter.ai/api/v1", model="test/model",
-                        quiet_mode=True, session_db=db, session_id="s-e2e", skip_context_files=True, skip_memory=True)
+                        quiet_mode=True, session_db=db, persistence=db, session_id="s-e2e", skip_context_files=True, skip_memory=True)
     agent._session_db_created = True
 
     reply = SimpleNamespace(choices=[SimpleNamespace(message=SimpleNamespace(content=json.dumps(
@@ -281,7 +281,7 @@ def test_e2e_completed_turn_writes_a_readable_brief(monkeypatch, tmp_path):
     )
     session_brief.wait_for_brief_updates()
 
-    stored = db.get_session_brief("s-e2e")
+    stored = db.sessions.get_brief("s-e2e")
     assert seen_tasks == [session_brief.TASK_NAME]
     assert stored and stored["goal"] == "fix the parser" and stored["message_count"] == len(messages)
 

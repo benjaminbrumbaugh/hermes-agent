@@ -231,22 +231,39 @@ function streamFromPayload(
   return out
 }
 
+function childProgressFields(payload: SubagentPayload, prev: SubagentProgress | undefined) {
+  return {
+    apiCallCount: count(payload.api_call_count) ?? count(payload.api_calls) ?? prev?.apiCallCount,
+    hasReportedStart: num(payload.started_at) !== undefined || prev?.hasReportedStart === true,
+    lastTool: str(payload.last_tool) || str(payload.tool_name) || prev?.lastTool,
+    maxIterations: count(payload.max_iterations) ?? prev?.maxIterations
+  }
+}
+
+function preserveSnapshotCounters(projected: SubagentProgress, prev: SubagentProgress | undefined): void {
+  // A snapshot can predate a live frame. Neither cumulative counter may rewind.
+  if (prev?.apiCallCount !== undefined && projected.apiCallCount !== undefined) {
+    projected.apiCallCount = Math.max(prev.apiCallCount, projected.apiCallCount)
+  }
+
+  if (prev?.maxIterations !== undefined && projected.maxIterations !== undefined) {
+    projected.maxIterations = Math.max(prev.maxIterations, projected.maxIterations)
+  }
+}
+
 function toProgress(payload: SubagentPayload, prev: SubagentProgress | undefined, eventType = ''): SubagentProgress {
   const at = Date.now()
   const status = asStatus(payload.status, eventType === 'subagent.complete')
   const tool = str(payload.tool_name)
-  const lastTool = str(payload.last_tool) || tool
-  const reportedStart = num(payload.started_at)
   const stream = streamFromPayload(payload, status, eventType, at).reduce(appendStream, prev?.stream ?? [])
   const filesRead = strList(payload.files_read)
   const filesWritten = strList(payload.files_written)
 
   return {
-    apiCallCount: count(payload.api_call_count) ?? count(payload.api_calls) ?? prev?.apiCallCount,
+    ...childProgressFields(payload, prev),
     id: prev?.id ?? idOf(payload),
     parentId: str(payload.parent_id) || prev?.parentId || null,
     goal: str(payload.goal) || prev?.goal || 'Subagent',
-    hasReportedStart: reportedStart !== undefined || prev?.hasReportedStart === true,
     sessionId: str(payload.child_session_id) || prev?.sessionId,
     delegationId: str(payload.delegation_id) || prev?.delegationId,
     model: str(payload.model) || prev?.model,
@@ -264,9 +281,7 @@ function toProgress(payload: SubagentPayload, prev: SubagentProgress | undefined
     filesWritten: filesWritten.length ? filesWritten : (prev?.filesWritten ?? []),
     stream,
     summary: str(payload.summary) || timeoutSummary(payload) || prev?.summary || undefined,
-    currentTool: TERMINAL.has(status) ? undefined : tool || prev?.currentTool,
-    lastTool: lastTool || prev?.lastTool,
-    maxIterations: count(payload.max_iterations) ?? prev?.maxIterations
+    currentTool: TERMINAL.has(status) ? undefined : tool || prev?.currentTool
   }
 }
 
@@ -304,15 +319,7 @@ export function reconcileSubagentSnapshot(
     projected.startedAt = (num(payload.started_at) ?? 0) * 1000 || prev?.startedAt || projected.startedAt
     projected.updatedAt = prev?.updatedAt ?? projected.startedAt
 
-    // A snapshot may have been captured before a newer live progress frame.
-    // Both counters are monotonic for a child, so never move either backward.
-    if (prev?.apiCallCount !== undefined && projected.apiCallCount !== undefined) {
-      projected.apiCallCount = Math.max(prev.apiCallCount, projected.apiCallCount)
-    }
-
-    if (prev?.maxIterations !== undefined && projected.maxIterations !== undefined) {
-      projected.maxIterations = Math.max(prev.maxIterations, projected.maxIterations)
-    }
+    preserveSnapshotCounters(projected, prev)
 
     // A roster records the last tool, not a currently executing call. Seed cold
     // activity only; a repeated snapshot must not append over newer live text.
@@ -375,8 +382,8 @@ export function clearSessionSubagents(sid: string) {
  * from the display while background subagents that outlived the spawning turn
  * remain visible (and still accept late progress/complete events).
  *
- * Distinct from `clearSessionSubagents` (used by the Stop action, which
- * genuinely cancels running subagents and so should drop them all) and from
+ * Also what the Stop action uses: Stop ends the turn, not the background
+ * subagents it spawned. Distinct from `clearSessionSubagents` (drops every row) and from
  * `pruneDelegateFallbackSubagents` (which filters by id prefix to remove
  * placeholder rows once the real native event arrives).
  */
@@ -436,6 +443,28 @@ export function upsertSubagent(sid: string, payload: SubagentPayload, createIfMi
   setSessionSubagents(sid, list, nextList)
 }
 
+// Statuses that end a subagent run. The store's asStatus normalizes the last
+// three to failed/interrupted, so the event path treats them as terminal too.
+const SUBAGENT_TERMINAL_STATUSES = new Set([
+  'completed',
+  'failed',
+  'interrupted',
+  'timeout',
+  'error',
+  'cancelled',
+  'canceled'
+])
+
+/** True only for a `subagent.complete` carrying a status that ends the run —
+ *  the one event the interrupted-session guard in the message-stream must let
+ *  through (#75505). */
+export const isTerminalSubagentCompletion = (
+  eventType: string,
+  payload: Record<string, unknown> | undefined | null
+): boolean =>
+  eventType === 'subagent.complete' &&
+  SUBAGENT_TERMINAL_STATUSES.has(typeof payload?.status === 'string' ? payload.status : '')
+
 export function buildSubagentTree(items: readonly SubagentProgress[]): SubagentNode[] {
   const nodes = new Map<string, SubagentNode>()
 
@@ -489,6 +518,20 @@ export function activeSubagentProgress(items: readonly SubagentProgress[]): Acti
     startedAt: hasStarts ? Math.min(...active.map(item => item.startedAt)) : undefined
   }
 }
+
+/** Spawn-tree panel scope (#75505): running/queued rows from EVERY session —
+ *  cross-session visibility is the point, a background session's live work
+ *  must stay visible — but terminal rows only for the session the user is in.
+ *  The status-bar indicator counts the same way, so the count and the tree it
+ *  opens can never disagree, while finished history from inactive sessions
+ *  stops accumulating forever. */
+export const subagentsForPanel = (
+  bySession: Record<string, SubagentProgress[]>,
+  activeSessionId: string | null
+): SubagentProgress[] =>
+  Object.entries(bySession).flatMap(([sid, items]) =>
+    sid === activeSessionId ? items : items.filter(item => item.status === 'running' || item.status === 'queued')
+  )
 
 export const failedSubagentCount = (items: readonly SubagentProgress[]) =>
   items.filter(item => item.status === 'failed' || item.status === 'interrupted').length

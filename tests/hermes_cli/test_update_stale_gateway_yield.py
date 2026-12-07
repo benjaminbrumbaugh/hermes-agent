@@ -63,23 +63,39 @@ def test_cron_status_still_green_after_a_clean_tick(cron_home):
     assert "cron jobs will fire automatically" in _status_block([4242])
 
 
-@pytest.mark.skipif(not hasattr(signal, "SIGUSR1"), reason="POSIX drain-first restart signal")
-def test_update_signals_proven_stale_gateway_survivor(cron_home, tmp_path):
+@pytest.mark.platforms("posix")
+def test_update_signals_proven_stale_gateway_survivor(cron_home, tmp_path, monkeypatch):
     """A `stale` fleet-matrix row gets SIGUSR1 (request_restart); a `current` row is untouched."""
     from hermes_cli.update_cmd_fleet import _GatewayRestartOutcome
     from hermes_cli.update_cmd_stale_survivors import signal_stale_fleet_survivors
+    from hermes_cli import gateway
+
+    # This owned stand-in is manual; never inventory the host's real services.
+    monkeypatch.setattr(gateway, "_get_service_pids", lambda **_kwargs: set())
 
     marker = tmp_path / "got_sigusr1"
+    # Marker paths are data, not source-checkout identity. Keep this relative so
+    # an enclosing checkout around the temp root cannot make the child foreign.
     child = subprocess.Popen(
         [sys.executable, "-c",
          "import signal, sys, time\n"
-         f"signal.signal(signal.SIGUSR1, lambda *_: (open({str(marker)!r}, 'w').write('x'), sys.exit(75)))\n"
+         f"signal.signal(signal.SIGUSR1, lambda *_: (open({marker.name!r}, 'w').write('x'), sys.exit(75)))\n"
          "print('ready', flush=True)\n"
          "time.sleep(120)"],
-        stdout=subprocess.PIPE, stdin=subprocess.DEVNULL, text=True,
+        stdout=subprocess.PIPE, stdin=subprocess.DEVNULL, text=True, cwd=tmp_path,
     )
     try:
         assert child.stdout.readline().strip() == "ready"
+        real_kill = os.kill
+        delivered = []
+
+        def signal_owned_child(pid, sig):
+            if sig != 0:
+                delivered.append((pid, sig))
+                assert pid == child.pid, "attempted to signal a process outside the fixture"
+            return real_kill(pid, sig)
+
+        monkeypatch.setattr(os, "kill", signal_owned_child)
         restart = _GatewayRestartOutcome(
             incomplete=True, phase_errors=[], pre_restart_gateway_pids=[child.pid], restarted_services=[],
             failed_or_stale_units=[], relaunched_profiles=[], externally_supervised_profiles=[], killed_pids=set(),
@@ -88,9 +104,12 @@ def test_update_signals_proven_stale_gateway_survivor(cron_home, tmp_path):
             {"profile": "default", "pid": child.pid, "state": "stale", "code_sha": "a" * 40},
             {"profile": "fresh", "pid": os.getpid(), "state": "current", "code_sha": "b" * 40},
         ]
-        with contextlib.redirect_stdout(io.StringIO()):
+        output = io.StringIO()
+        with contextlib.redirect_stdout(output):
             signalled = signal_stale_fleet_survivors(fleet, restart, 10.0)
+        assert signalled == [child.pid], output.getvalue()
         assert child.wait(timeout=15) == 75
+        assert delivered == [(child.pid, signal.SIGUSR1)]
     finally:
         if child.poll() is None:
             child.kill()
@@ -103,27 +122,31 @@ def test_update_signals_proven_stale_gateway_survivor(cron_home, tmp_path):
 
 
 def test_verify_fleet_hands_stale_rows_to_survivor_signalling(monkeypatch):
-    """The wiring: a stale fleet matrix reaches signal_stale_fleet_survivors before exit 1."""
+    """The wiring: a stale fleet matrix reaches signal_stale_fleet_survivors; the restart stays owed."""
     import hermes_cli.update_cmd_fleet as fleet_mod
+    import hermes_cli.update_cmd_fleet_verify as fleet_verify
     import hermes_cli.update_cmd_stale_survivors as surv
-    import hermes_cli.update_cmd as update_cmd
+    from hermes_cli import update_cmd
     from hermes_cli.update_cmd_fleet import _GatewayRestartOutcome
 
     stale_fleet = [{"profile": "default", "pid": 4242, "state": "stale", "code_sha": "a" * 40}]
     seen = {}
-    monkeypatch.setattr(fleet_mod, "_print_legacy_units_warning", lambda: None)
+    monkeypatch.setattr(fleet_verify, "_print_legacy_units_warning", lambda: None)
     monkeypatch.setattr(update_cmd, "_finish_dashboard_update_cleanup", lambda *a, **k: None)
+    # The live post-update dashboard pass restarts a managed hermes-dashboard unit.
+    monkeypatch.setattr("hermes_cli.update_cmd_maint._refresh_dashboard_after_update", lambda **k: set())
     monkeypatch.setattr(update_cmd, "_surviving_pre_update_serve_runtimes", lambda plan: [])
-    monkeypatch.setattr(fleet_mod, "_collect_fleet_snapshot", lambda restart, expected: stale_fleet)
+    monkeypatch.setattr(fleet_verify, "_collect_fleet_snapshot", lambda restart, expected: stale_fleet)
     monkeypatch.setattr(surv, "signal_stale_fleet_survivors",
                         lambda fleet, restart, budget: seen.setdefault("fleet", fleet) and [])
     restart = _GatewayRestartOutcome(
         incomplete=False, phase_errors=[], pre_restart_gateway_pids=[4242], restarted_services=[],
         failed_or_stale_units=[], relaunched_profiles=[], externally_supervised_profiles=[], killed_pids=set(),
     )
-    with contextlib.redirect_stdout(io.StringIO()), pytest.raises(SystemExit) as exc:
-        fleet_mod._verify_fleet_after_update(
+    with contextlib.redirect_stdout(io.StringIO()):
+        fleet_verify._verify_fleet_after_update(
             restart, _pre_update_plan=None, _windows_gateway_resume=None, update_complete=True,
         )
-    assert exc.value.code == 1
+    # Contract C3: was SystemExit(1); now flagged incomplete (owed restart, marker kept).
+    assert restart.incomplete
     assert seen["fleet"] == stale_fleet

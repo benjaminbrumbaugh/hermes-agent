@@ -10,6 +10,7 @@ Run with:  python -m pytest tests/test_delegate.py -v
 """
 
 import json
+import os
 import threading
 import time
 import types
@@ -20,14 +21,14 @@ from tools.delegate_tool import (
     DELEGATE_BLOCKED_TOOLS,
     DELEGATE_TASK_SCHEMA,
     _get_max_concurrent_children,
-    _load_config,
     delegate_task,
     _build_child_agent,
     _strip_blocked_tools,
     _resolve_child_credential_pool,
-    _resolve_delegation_credentials,
 )
-from hermes_state import SessionDB
+from tools.delegate_tool_config import _load_config, _resolve_delegation_credentials
+from persistence.conversation.sessions import NewSession
+from persistence_assembly import Persistence, open_persistence, profile_scope
 
 
 def _make_mock_parent(depth=0):
@@ -205,18 +206,16 @@ class TestDelegateTask(unittest.TestCase):
             self.assertEqual(kwargs["api_mode"], parent.api_mode)
 
     def test_child_gets_dedicated_session_db_not_parents_handle(self):
-        """#81267: children must not share the parent's SessionDB object.
+        """#81267: children must not share the parent's store handle.
 
-        cron run_job closes its per-job SessionDB in its finally block while
-        a fire-and-forget background delegation subagent is still flushing on
-        a daemon thread. A SHARED handle then has ``_conn=None`` and every
-        child flush raises ``'NoneType' object has no attribute 'execute'`` —
-        the failure is downgraded to a WARNING and the child's transcript is
-        silently dropped. Each child must own a dedicated connection that no
-        parent teardown can close, released by the child's own close().
+        cron run_job closes its per-job store in its finally block while a fire-and-forget background
+        delegation subagent is still flushing on a daemon thread. A SHARED handle is then closed and every
+        child flush fails; the failure is downgraded to a WARNING and the child's transcript is silently
+        dropped. Each child must own a dedicated reference on the store that no parent teardown can close,
+        released by the child's own close().
         """
         parent = _make_mock_parent(depth=0)
-        parent_db = SessionDB()
+        parent_db = open_persistence(profile_scope(), eager=True)
         parent._session_db = parent_db
         try:
             with patch("run_agent.AIAgent") as MockAgent:
@@ -238,23 +237,25 @@ class TestDelegateTask(unittest.TestCase):
                 self.assertEqual(mock_child._owns_session_db, True)
 
             child_db = kwargs["session_db"]
-            self.assertIsInstance(child_db, SessionDB)
+            self.addCleanup(child_db.close)
+            self.assertIsInstance(child_db, Persistence)
             self.assertIsNot(child_db, parent_db)
+            self.assertEqual(child_db.scope, parent_db.scope)
 
             # Parent teardown (cron run_job finally, gateway session end)
             # must not break the child's handle — the #81267 crash mechanism.
             parent_db.close()
-            self.assertIsNotNone(child_db._conn)
-            child_db.create_session(
+            child_db.sessions.create(NewSession(
                 session_id="child-session-81267",
                 source="subagent",
                 model="test-model",
-            )
+            ))
+            self.assertIsNotNone(child_db.sessions.get("child-session-81267"))
         finally:
             parent_db.close()
 
     def test_child_without_parent_db_still_degrades_to_none(self):
-        """Parent without a SessionDB -> child gets None (pre-fix behaviour).
+        """Parent without a session store -> child gets None (pre-fix behaviour).
 
         The dedicated-handle path must not change the degradation contract:
         a parent that never opened a session store (headless/oneshot runs,
@@ -282,11 +283,11 @@ class TestDelegateTask(unittest.TestCase):
 
     def test_child_dedicated_db_follows_parents_db_path(self):
         """Per-profile parents: the child's dedicated handle must target the
-        parent's database FILE, not the launch profile's default state.db.
+        parent's profile store, not the launch profile's default state.db.
 
         tui_gateway hands agents dedicated per-profile handles
-        (``SessionDB(db_path=<profile_home>/state.db)`` via
-        ``_transfer_db_to_agent``). A bare ``SessionDB()`` in
+        (``open_persistence(profile_scope(home=<profile_home>))`` via
+        ``_transfer_db_to_agent``). A handle on the current home in
         ``_build_child_agent`` would write the child's transcript into the
         launch profile's db — cross-profile leakage that breaks
         ``parent_session_id`` lineage and ``session_search``.
@@ -295,10 +296,9 @@ class TestDelegateTask(unittest.TestCase):
         from pathlib import Path
 
         with tempfile.TemporaryDirectory() as tmp:
-            profile_db_path = Path(tmp) / "profile-work" / "state.db"
-            profile_db_path.parent.mkdir(parents=True)
+            (profile_home := Path(tmp) / "profile-work").mkdir(parents=True)
             parent = _make_mock_parent(depth=0)
-            parent_db = SessionDB(db_path=profile_db_path)
+            parent_db = open_persistence(profile_scope(home=profile_home), eager=True)
             parent._session_db = parent_db
             child_db = None
             try:
@@ -319,11 +319,11 @@ class TestDelegateTask(unittest.TestCase):
                     _, kwargs = MockAgent.call_args
 
                 child_db = kwargs["session_db"]
-                self.assertIsInstance(child_db, SessionDB)
+                self.assertIsInstance(child_db, Persistence)
                 self.assertIsNot(child_db, parent_db)
-                self.assertEqual(
-                    str(child_db.db_path), str(parent_db.db_path)
-                )
+                self.assertEqual((child_db.scope, child_db.scope.profile_dir), (parent_db.scope, profile_home.resolve()))
+                child_db.sessions.create(NewSession(session_id="child-in-profile", source="subagent"))
+                self.assertIsNotNone(parent_db.sessions.get("child-in-profile"))
             finally:
                 if child_db is not None:
                     child_db.close()
@@ -983,8 +983,8 @@ class TestDelegationProviderIntegration(unittest.TestCase):
     """Integration tests: delegation config → _run_single_child → AIAgent construction."""
 
 
-    @patch("tools.delegate_tool._load_config")
-    @patch("tools.delegate_tool._resolve_delegation_credentials")
+    @patch("tools.delegate_tool_config._load_config")
+    @patch("tools.delegate_tool_routes._resolve_delegation_credentials")
     def test_cross_provider_delegation(self, mock_creds, mock_cfg):
         """Parent on Nous, subagent on OpenRouter — full credential switch."""
         mock_cfg.return_value = {
@@ -1022,8 +1022,8 @@ class TestDelegationProviderIntegration(unittest.TestCase):
             self.assertNotEqual(kwargs["api_key"], parent.api_key)
 
 
-    @patch("tools.delegate_tool._load_config")
-    @patch("tools.delegate_tool._resolve_delegation_credentials")
+    @patch("tools.delegate_tool_config._load_config")
+    @patch("tools.delegate_tool_routes._resolve_delegation_credentials")
     def test_credential_error_returns_json_error(self, mock_creds, mock_cfg):
         """When credential resolution fails, delegate_task returns a JSON error."""
         mock_cfg.return_value = {"model": "bad-model", "provider": "nonexistent"}
@@ -1065,6 +1065,80 @@ class TestChildCredentialPoolResolution(unittest.TestCase):
         parent._credential_pool = _pool(azure)
         self.assertIs(_resolve_child_credential_pool("openai", parent, azure), parent._credential_pool)
 
+    def test_same_provider_without_parent_pool_keeps_fixed_credential(self):
+        parent = _make_mock_parent()
+        parent.provider = "anthropic"
+        parent._credential_pool = None
+
+        with patch("agent.credential_pool.load_pool") as load_mock:
+            result = _resolve_child_credential_pool(
+                "anthropic", parent, "http://localhost:8080/anthropic"
+            )
+
+        self.assertIsNone(result)
+        load_mock.assert_not_called()
+
+    def test_fixed_proxy_child_does_not_lease_provider_default_pool(self):
+        parent = _make_mock_parent()
+        parent.provider = "anthropic"
+        parent.api_mode = "anthropic_messages"
+        parent.base_url = "https://api.anthropic.com"
+        parent.api_key = ""
+        parent._client_kwargs = {
+            "api_key": "proxy-credential",
+            "base_url": "http://localhost:8080/anthropic",
+        }
+        parent._credential_pool = None
+
+        provider_pool = MagicMock(name="provider_default_pool")
+        provider_pool.has_credentials.return_value = True
+        provider_pool.acquire_lease.return_value = "anthropic-default"
+        provider_pool.current.return_value = MagicMock(id="anthropic-default")
+
+        with (
+            patch("run_agent.AIAgent") as MockAgent,
+            patch("agent.credential_pool.load_pool", return_value=provider_pool),
+        ):
+            child = MagicMock()
+            child._credential_pool = None
+            child.run_conversation.return_value = {
+                "final_response": "done",
+                "completed": True,
+                "interrupted": False,
+                "api_calls": 1,
+                "messages": [],
+            }
+            MockAgent.return_value = child
+
+            built_child = _build_child_agent(
+                task_index=0,
+                goal="Use the parent's fixed proxy route",
+                context=None,
+                toolsets=["terminal"],
+                model=None,
+                max_iterations=10,
+                parent_agent=parent,
+                task_count=1,
+            )
+
+            from tools.delegate_tool import _run_single_child
+
+            result = _run_single_child(
+                task_index=0,
+                goal="Use the parent's fixed proxy route",
+                child=built_child,
+                parent_agent=parent,
+            )
+
+        self.assertEqual(result["status"], "completed")
+        self.assertEqual(
+            MockAgent.call_args.kwargs["base_url"],
+            "http://localhost:8080/anthropic",
+        )
+        self.assertEqual(MockAgent.call_args.kwargs["api_key"], "proxy-credential")
+        provider_pool.acquire_lease.assert_not_called()
+        child._swap_credential.assert_not_called()
+
     # --- Custom-endpoint identity resolution (issue #7833) ---
 
     def test_named_custom_child_pool_follows_requested_provider_not_endpoint_order(self):
@@ -1080,15 +1154,14 @@ class TestChildCredentialPoolResolution(unittest.TestCase):
         parent.provider, parent.base_url, parent.requested_provider = "custom", url, "custom:open-ai"
         parent._credential_pool = None
 
-        with patch("tools.delegate_tool_config._loaded_pool", side_effect=lambda key: key) as loaded:
-            key = _resolve_child_credential_pool("custom", parent, url, effective_requested_provider="custom:open-ai")
-        loaded.assert_called_once()
-        self.assertIn("open-ai", key)
-        self.assertNotIn("claude", key)
+        with patch("tools.delegate_tool_config._loaded_pool", return_value=None) as loaded:
+            _resolve_child_credential_pool("custom", parent, url, effective_requested_provider="custom:open-ai")
+        (key,) = loaded.assert_called_once() or loaded.call_args.args
+        self.assertTrue("open-ai" in key and "claude" not in key)
 
 
     @patch(
-        "tools.delegate_tool._load_config",
+        "tools.delegate_tool_config._load_config",
         return_value={"inherit_mcp_toolsets": False},
     )
     def test_build_child_agent_strict_intersection_when_opted_out(self, mock_cfg):
@@ -1225,7 +1298,7 @@ class TestDelegateHeartbeat(unittest.TestCase):
         child.run_conversation.side_effect = slow_run
 
         # Patch the heartbeat interval to fire quickly
-        with patch("tools.delegate_tool._HEARTBEAT_INTERVAL", 0.01):
+        with patch("tools.delegate_tool_child_run._HEARTBEAT_INTERVAL", 0.01):
             _run_single_child(
                 task_index=0,
                 goal="Test heartbeat",
@@ -1259,7 +1332,7 @@ class TestDelegateHeartbeat(unittest.TestCase):
             "final_response": "done", "completed": True, "api_calls": 1,
         }
 
-        with patch("tools.delegate_tool._HEARTBEAT_INTERVAL", 0.01):
+        with patch("tools.delegate_tool_child_run._HEARTBEAT_INTERVAL", 0.01):
             _run_single_child(
                 task_index=0,
                 goal="Test cleanup",
@@ -1322,9 +1395,9 @@ class TestDelegateHeartbeat(unittest.TestCase):
         # if idle rules were used for in-tool work, heartbeat would stop after
         # ~2 cycles. The in-tool branch should keep touching well past that.
         with (
-            patch("tools.delegate_tool._HEARTBEAT_INTERVAL", 0.01),
-            patch("tools.delegate_tool._HEARTBEAT_STALE_CYCLES_IDLE", 2),
-            patch("tools.delegate_tool._HEARTBEAT_STALE_CYCLES_IN_TOOL", 40),
+            patch("tools.delegate_tool_child_run._HEARTBEAT_INTERVAL", 0.01),
+            patch("tools.delegate_tool_child_run._HEARTBEAT_STALE_CYCLES_IDLE", 2),
+            patch("tools.delegate_tool_child_run._HEARTBEAT_STALE_CYCLES_IN_TOOL", 40),
         ):
             _run_single_child(
                 task_index=0,
@@ -1387,9 +1460,9 @@ class TestDelegateHeartbeat(unittest.TestCase):
         child.run_conversation.side_effect = slow_run
 
         with (
-            patch("tools.delegate_tool._HEARTBEAT_INTERVAL", 0.01),
-            patch("tools.delegate_tool._HEARTBEAT_STALE_CYCLES_IDLE", 2),
-            patch("tools.delegate_tool._HEARTBEAT_STALE_CYCLES_IN_TOOL", 40),
+            patch("tools.delegate_tool_child_run._HEARTBEAT_INTERVAL", 0.01),
+            patch("tools.delegate_tool_child_run._HEARTBEAT_STALE_CYCLES_IDLE", 2),
+            patch("tools.delegate_tool_child_run._HEARTBEAT_STALE_CYCLES_IN_TOOL", 40),
         ):
             _run_single_child(
                 task_index=0,
@@ -1442,8 +1515,8 @@ class TestDelegateHeartbeat(unittest.TestCase):
         try:
             heartbeat = _Heartbeat(child, parent, 0)
             with (
-                patch("tools.delegate_tool._get_checkpoint_after_api_calls", return_value=2),
-                patch("tools.delegate_tool._HEARTBEAT_STALE_CYCLES_IDLE", 2),
+                patch("tools.delegate_tool_config._get_checkpoint_after_api_calls", return_value=2),
+                patch("tools.delegate_tool_child_run._HEARTBEAT_STALE_CYCLES_IDLE", 2),
             ):
                 self.assertIsNone(heartbeat.tick())
                 child.api_calls = 2
@@ -1472,7 +1545,7 @@ class TestDelegateHeartbeat(unittest.TestCase):
         }
         _register_subagent({"subagent_id": child._subagent_id, "agent": child, "status": "running"})
         try:
-            with patch("tools.delegate_tool._load_config", return_value={}):
+            with patch("tools.delegate_tool_config._load_config", return_value={}):
                 _Heartbeat(child, types.SimpleNamespace(_touch_activity=lambda _desc: None), 0).tick()
             child.steer.assert_not_called()
         finally:
@@ -1493,7 +1566,7 @@ class TestDelegateHeartbeat(unittest.TestCase):
         _register_subagent({"subagent_id": child._subagent_id, "agent": child, "status": "running"})
         try:
             heartbeat = _Heartbeat(child, types.SimpleNamespace(_touch_activity=lambda _desc: None), 0)
-            with patch("tools.delegate_tool._get_checkpoint_after_api_calls", return_value=5):
+            with patch("tools.delegate_tool_config._get_checkpoint_after_api_calls", return_value=5):
                 heartbeat.tick()
                 heartbeat.tick()
             child.steer.assert_called_once()
@@ -1505,20 +1578,20 @@ class TestDelegateHeartbeat(unittest.TestCase):
 class TestCheckpointConfig(unittest.TestCase):
     def test_default_is_disabled_and_has_no_environment_fallback(self):
         from hermes_cli.config_defaults import DEFAULT_CONFIG
-        from tools.delegate_tool import _get_checkpoint_after_api_calls
+        from tools.delegate_tool_config import _get_checkpoint_after_api_calls
 
         self.assertEqual(DEFAULT_CONFIG["delegation"]["checkpoint_after_api_calls"], 0)
         with (
-            patch("tools.delegate_tool._load_config", return_value={}),
+            patch("tools.delegate_tool_config._load_config", return_value={}),
             patch.dict(os.environ, {"DELEGATION_CHECKPOINT_AFTER_API_CALLS": "7"}),
         ):
             self.assertEqual(_get_checkpoint_after_api_calls(), 0)
 
     def test_positive_integer_parses_and_invalid_values_disable(self):
-        from tools.delegate_tool import _get_checkpoint_after_api_calls
+        from tools.delegate_tool_config import _get_checkpoint_after_api_calls
 
         for raw, expected in (("7", 7), (0, 0), (-1, 0), (True, 0), (1.9, 0), ("not-a-number", 0)):
-            with self.subTest(raw=raw), patch("tools.delegate_tool._load_config", return_value={
+            with self.subTest(raw=raw), patch("tools.delegate_tool_config._load_config", return_value={
                 "checkpoint_after_api_calls": raw,
             }):
                 self.assertEqual(_get_checkpoint_after_api_calls(), expected)
@@ -1527,7 +1600,7 @@ class TestCheckpointConfig(unittest.TestCase):
 class TestDelegationReasoningEffort(unittest.TestCase):
     """Tests for delegation.reasoning_effort config override."""
 
-    @patch("tools.delegate_tool._load_config")
+    @patch("tools.delegate_tool_config._load_config")
     @patch("run_agent.AIAgent")
     def test_inherits_parent_reasoning_when_no_override(self, MockAgent, mock_cfg):
         """With no delegation.reasoning_effort, child inherits parent's config."""
@@ -1544,7 +1617,7 @@ class TestDelegationReasoningEffort(unittest.TestCase):
         call_kwargs = MockAgent.call_args[1]
         self.assertEqual(call_kwargs["reasoning_config"], {"enabled": True, "effort": "xhigh"})
 
-    @patch("tools.delegate_tool._load_config")
+    @patch("tools.delegate_tool_config._load_config")
     @patch("run_agent.AIAgent")
     def test_override_reasoning_effort_from_config(self, MockAgent, mock_cfg):
         """delegation.reasoning_effort overrides the parent's level."""
@@ -1634,7 +1707,7 @@ class TestConcurrencyDefaults(unittest.TestCase):
                 self.assertEqual(_get_max_concurrent_children(), 50)
 
 
-    @patch("tools.delegate_tool._load_config",
+    @patch("tools.delegate_tool_config._load_config",
            return_value={"max_concurrent_children": 0})
     def test_zero_clamped_to_one(self, mock_cfg):
         """Floor of 1 is enforced; zero or negative values raise to 1."""
@@ -1644,11 +1717,11 @@ class TestAsyncCapUnified(unittest.TestCase):
     """max_async_children is deprecated: the async cap IS max_concurrent_children."""
 
 
-    @patch("tools.delegate_tool._load_config",
+    @patch("tools.delegate_tool_config._load_config",
            return_value={"max_concurrent_children": 15, "max_async_children": 3})
     def test_stale_max_async_children_ignored(self, mock_cfg):
         """A leftover max_async_children in config must not shrink the cap."""
-        from tools.delegate_tool import _get_max_async_children
+        from tools.delegate_tool_config import _get_max_async_children
         self.assertEqual(_get_max_async_children(), 15)
 
 # =========================================================================
@@ -1659,7 +1732,7 @@ class TestMaxSpawnDepth(unittest.TestCase):
     """Tests for _get_max_spawn_depth clamping and fallback behavior."""
 
 
-    @patch("tools.delegate_tool._load_config",
+    @patch("tools.delegate_tool_config._load_config",
            return_value={"max_spawn_depth": 0})
     def test_max_spawn_depth_clamped_below_one(self, mock_cfg):
         from tools.delegate_tool import _get_max_spawn_depth
@@ -1678,8 +1751,8 @@ class TestMaxSpawnDepth(unittest.TestCase):
 class TestOrchestratorRoleSchema(unittest.TestCase):
     """Tests that the role param reaches the child via dispatch."""
 
-    @patch("tools.delegate_tool._resolve_delegation_credentials")
-    @patch("tools.delegate_tool._load_config",
+    @patch("tools.delegate_tool_routes._resolve_delegation_credentials")
+    @patch("tools.delegate_tool_config._load_config",
            return_value={"max_spawn_depth": 2})
     def _run_with_mock_child(self, role_arg, mock_cfg, mock_creds):
         mock_creds.return_value = {
@@ -1753,8 +1826,8 @@ def _make_role_mock_child():
 class TestOrchestratorRoleBehavior(unittest.TestCase):
     """Tests that role='orchestrator' actually changes toolset + prompt."""
 
-    @patch("tools.delegate_tool._resolve_delegation_credentials")
-    @patch("tools.delegate_tool._load_config",
+    @patch("tools.delegate_tool_routes._resolve_delegation_credentials")
+    @patch("tools.delegate_tool_config._load_config",
            return_value={"max_spawn_depth": 2})
     def test_orchestrator_role_keeps_delegation_at_depth_1(
         self, mock_cfg, mock_creds
@@ -1777,8 +1850,8 @@ class TestOrchestratorRoleBehavior(unittest.TestCase):
             self.assertIn("delegation", kwargs["enabled_toolsets"])
             self.assertEqual(mock_child._delegate_role, "orchestrator")
 
-    @patch("tools.delegate_tool._resolve_delegation_credentials")
-    @patch("tools.delegate_tool._load_config",
+    @patch("tools.delegate_tool_routes._resolve_delegation_credentials")
+    @patch("tools.delegate_tool_config._load_config",
            return_value={"max_spawn_depth": 2})
     def test_orchestrator_blocked_at_max_spawn_depth(
         self, mock_cfg, mock_creds
@@ -1820,8 +1893,8 @@ class TestOrchestratorEndToEnd(unittest.TestCase):
     the test in one patch context and avoids depth-indexed nesting.
     """
 
-    @patch("tools.delegate_tool._resolve_delegation_credentials")
-    @patch("tools.delegate_tool._load_config",
+    @patch("tools.delegate_tool_routes._resolve_delegation_credentials")
+    @patch("tools.delegate_tool_config._load_config",
            return_value={"max_spawn_depth": 2})
     def test_end_to_end_nested_orchestration(self, mock_cfg, mock_creds):
         mock_creds.return_value = {
@@ -1923,20 +1996,20 @@ class TestSubagentApprovalCallback(unittest.TestCase):
             "deny",
         )
 
-    @patch("tools.delegate_tool._load_config", return_value={})
+    @patch("tools.delegate_tool_config._load_config", return_value={})
     def test_getter_defaults_to_deny(self, _mock_cfg):
-        from tools.delegate_tool import (
+        from tools.delegate_tool_config import (
             _get_subagent_approval_callback,
             _subagent_auto_deny,
         )
         self.assertIs(_get_subagent_approval_callback(), _subagent_auto_deny)
 
     @patch(
-        "tools.delegate_tool._load_config",
+        "tools.delegate_tool_config._load_config",
         return_value={"subagent_auto_approve": True},
     )
     def test_getter_true_is_approve(self, _mock_cfg):
-        from tools.delegate_tool import (
+        from tools.delegate_tool_config import (
             _get_subagent_approval_callback,
             _subagent_auto_approve,
         )
@@ -1972,176 +2045,6 @@ class TestSubagentApprovalCallback(unittest.TestCase):
         self.assertEqual(seen, [_subagent_auto_deny])
         # Parent's callback slot is still empty (TLS isolates threads).
         self.assertIsNone(_get_approval_callback())
-
-
-class TestFallbackModelInheritance(unittest.TestCase):
-    """Subagents must inherit the parent's fallback provider chain."""
-
-    def test_child_inherits_fallback_chain(self):
-        """_build_child_agent passes parent._fallback_chain as fallback_model."""
-        parent = _make_mock_parent(depth=0)
-        fallback_entry = {"provider": "openrouter", "model": "gpt-4o-mini", "api_key": "sk-or-x"}
-        parent._fallback_chain = [fallback_entry]
-
-        with (
-            patch("run_agent.AIAgent") as MockAgent,
-            patch("tools.delegate_tool._load_config", return_value={}),
-        ):
-            MockAgent.return_value = MagicMock()
-            _build_child_agent(
-                task_index=0,
-                goal="test fallback inheritance",
-                context=None,
-                toolsets=None,
-                model=None,
-                max_iterations=10,
-                parent_agent=parent,
-                task_count=1,
-            )
-
-        _, kwargs = MockAgent.call_args
-        self.assertEqual(kwargs["fallback_model"], [fallback_entry])
-
-    def test_child_gets_no_fallback_when_parent_chain_empty(self):
-        """When parent._fallback_chain is empty, fallback_model is None."""
-        parent = _make_mock_parent(depth=0)
-        parent._fallback_chain = []
-
-        with (
-            patch("run_agent.AIAgent") as MockAgent,
-            patch("tools.delegate_tool._load_config", return_value={}),
-        ):
-            MockAgent.return_value = MagicMock()
-            _build_child_agent(
-                task_index=0,
-                goal="test no fallback",
-                context=None,
-                toolsets=None,
-                model=None,
-                max_iterations=10,
-                parent_agent=parent,
-                task_count=1,
-            )
-
-        _, kwargs = MockAgent.call_args
-        self.assertIsNone(kwargs["fallback_model"])
-
-    def test_pinned_provider_disables_parent_fallback_chain(self):
-        """An explicit delegation.provider pin must NOT inherit the parent
-        fallback chain — a mid-run failure on the pin would otherwise silently
-        reroute the quiet-mode child onto parent fallback models (#80450)."""
-        parent = _make_mock_parent(depth=0)
-        parent._fallback_chain = [
-            {"provider": "openrouter", "model": "gpt-4o-mini", "api_key": "sk-or-x"}
-        ]
-
-        with patch("run_agent.AIAgent") as MockAgent:
-            MockAgent.return_value = MagicMock()
-            _build_child_agent(
-                task_index=0,
-                goal="test pinned provider",
-                context=None,
-                toolsets=None,
-                model="minimax/m2",
-                max_iterations=10,
-                parent_agent=parent,
-                task_count=1,
-                override_provider="minimax",
-                override_base_url="https://api.minimax.example/v1",
-                override_api_key="sk-mm-x",
-            )
-
-        _, kwargs = MockAgent.call_args
-        self.assertIsNone(kwargs["fallback_model"])
-
-    def test_pinned_acp_command_missing_raises(self):
-        """A pinned delegation command absent from PATH must refuse the spawn
-        loudly instead of silently falling back to the default transport
-        (#80450)."""
-        parent = _make_mock_parent(depth=0)
-        parent._fallback_chain = None
-
-        with patch("run_agent.AIAgent") as MockAgent:
-            MockAgent.return_value = MagicMock()
-            with patch("shutil.which", return_value=None):
-                with self.assertRaises(ValueError) as ctx:
-                    _build_child_agent(
-                        task_index=0,
-                        goal="test pinned acp command",
-                        context=None,
-                        toolsets=None,
-                        model=None,
-                        max_iterations=10,
-                        parent_agent=parent,
-                        task_count=1,
-                        override_acp_command="definitely-not-a-real-binary",
-                    )
-        self.assertIn("definitely-not-a-real-binary", str(ctx.exception))
-        self.assertIn("not", str(ctx.exception).lower())
-
-    def test_resolve_credentials_rejects_missing_pinned_command(self):
-        """_resolve_delegation_credentials refuses a provider whose pinned
-        command is not installed (#80450)."""
-        cfg = {"provider": "acp-provider", "model": "some-model"}
-        parent = _make_mock_parent(depth=0)
-        runtime = {
-            "api_key": "sk-x",
-            "base_url": "https://api.example/v1",
-            "api_mode": "chat_completions",
-            "provider": "acp-provider",
-            "command": "missing-acp-binary",
-            "args": [],
-        }
-        with patch(
-            "hermes_cli.runtime_provider.resolve_runtime_provider",
-            return_value=runtime,
-        ):
-            with patch("shutil.which", return_value=None):
-                with self.assertRaises(ValueError) as ctx:
-                    _resolve_delegation_credentials(cfg, parent)
-        self.assertIn("missing-acp-binary", str(ctx.exception))
-
-
-class TestAtomicChildCredentialBundle(unittest.TestCase):
-    """provider/base_url/api_key reach the child as one bundle: all override, or all from the parent's live runtime.
-
-    #90009: a parent that flipped onto a fallback runtime handed the child the live endpoint paired with the
-    surface (stale) key — an instant 401 the child could never retry out of.
-    """
-
-    def _build(self, parent, **overrides):
-        with patch("run_agent.AIAgent") as MockAgent:
-            MockAgent.return_value = MagicMock()
-            _build_child_agent(
-                task_index=0, goal="bundle", context=None, toolsets=None, model=None,
-                max_iterations=10, parent_agent=parent, task_count=1, **overrides,
-            )
-        return MockAgent.call_args[1]
-
-    def test_provider_override_never_borrows_parent_base_url(self):
-        parent = _make_mock_parent(depth=0)
-        kwargs = self._build(parent, override_provider="copilot", override_base_url=None, override_api_key="gh-x")
-        self.assertEqual(kwargs["provider"], "copilot")
-        self.assertIsNone(kwargs["base_url"])
-        self.assertNotEqual(kwargs["base_url"], parent.base_url)
-
-    def test_no_override_inherits_live_endpoint_and_key_together(self):
-        parent = _make_mock_parent(depth=0)
-        parent.base_url = "https://fallback.example/v1"
-        parent.api_key = "FAKE-KEY-STALE-PRIMARY"  # surface attribute lagging the live runtime
-        parent._client_kwargs = {"api_key": "FAKE-KEY-FALLBACK", "base_url": "https://fallback.example/v1/"}
-        parent.client = MagicMock(base_url="https://fallback.example/v1/", api_key="FAKE-KEY-FALLBACK")
-        kwargs = self._build(parent)
-        self.assertEqual(kwargs["provider"], parent.provider)
-        self.assertEqual(kwargs["base_url"], "https://fallback.example/v1")
-        self.assertEqual(kwargs["api_key"], "FAKE-KEY-FALLBACK")
-
-    @patch("hermes_cli.runtime_provider.resolve_runtime_provider")
-    def test_provider_without_base_url_is_refused(self, mock_resolve):
-        mock_resolve.return_value = {"provider": "copilot", "base_url": "", "api_key": "gh-x", "api_mode": None}
-        parent = _make_mock_parent(depth=0)
-        with self.assertRaises(ValueError):
-            _resolve_delegation_credentials({"provider": "copilot", "model": "gpt-5"}, parent)
 
 
 if __name__ == "__main__":

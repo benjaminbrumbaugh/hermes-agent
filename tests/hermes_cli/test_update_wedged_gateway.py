@@ -51,13 +51,14 @@ def tmp_path():
     The loop-tick witness tests bind real UNIX sockets under HERMES_HOME.
     pytest's default tmp_path nests deep enough on macOS that
     ``state/gateway.loop-tick.<pid>.sock`` exceeds the sockaddr_un limit and
-    ``bind()`` raises ``OSError: AF_UNIX path too long``. A mkdtemp directly
-    under the system temp root keeps the socket path well under the limit
-    on every platform.
+    ``bind()`` raises ``OSError: AF_UNIX path too long``. Keep allocation in
+    the runner-owned temp root, but address the same directory relative to
+    this module's unchanged cwd: the socket limit applies to the supplied
+    pathname, not the resolved inode's absolute path.
     """
     path = Path(tempfile.mkdtemp(prefix="hwg-"))
     try:
-        yield path
+        yield Path(os.path.relpath(path))
     finally:
         shutil.rmtree(path, ignore_errors=True)
 
@@ -127,7 +128,7 @@ def _start_freezeable_producer(tmp_path, block_s, errors, write_stall_s=1.5):
             await freeze_evt.wait()
             freeze_evt.clear()
             # Synchronous sleep: freezes the entire loop for block_s.
-            time.sleep(block_s)
+            time.sleep(block_s)  # noqa: ASYNC251 -- deliberately freezes the loop for block_s
 
     async def producer() -> None:
         loop = asyncio.get_running_loop()
@@ -806,7 +807,7 @@ class TestLoopTickTcpWitness:
             while not stop.is_set():
                 try:
                     conn, _ = srv.accept()
-                except socket.timeout:
+                except TimeoutError:
                     continue
                 try:
                     conn.sendall(b"1")

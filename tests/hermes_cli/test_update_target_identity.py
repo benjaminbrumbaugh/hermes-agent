@@ -25,6 +25,12 @@ def git(root, *args):
 
 @pytest.fixture
 def update_tree(tmp_path, monkeypatch):
+    from hermes_platform.resolver import git as git_resolver
+
+    # Resolve the host's developer directory before consumers install git-only
+    # subprocess fences; retain real resolver usability checks and real git.
+    developer_dir = git_resolver._probe_xcode_select_developer_dir()
+    monkeypatch.setattr(git_resolver, '_probe_xcode_select_developer_dir', lambda _env=None: developer_dir)
     monkeypatch.setenv('GIT_CONFIG_GLOBAL', str(tmp_path / 'git-config'))
     monkeypatch.setenv('GIT_CONFIG_NOSYSTEM', '1')
     monkeypatch.setenv('GIT_ALLOW_PROTOCOL', 'file')
@@ -56,6 +62,8 @@ def update_tree(tmp_path, monkeypatch):
     newer = git(origin, 'rev-parse', 'HEAD')
 
     monkeypatch.setattr(cli_main, 'PROJECT_ROOT', clone)
+    # Every consumer deliberately runs this disposable source on the host Python.
+    monkeypatch.setenv('PYTHONPATH', str(clone))
     monkeypatch.setattr(update_receipt, '_code_identity', lambda **_: {'commit': base})
     monkeypatch.setattr(cli_main, '_run_pre_update_backup', lambda *_: 'release-snapshot')
     monkeypatch.setattr(cli_main, '_pause_windows_gateways_for_update', lambda: None)
@@ -86,6 +94,40 @@ def update_tree(tmp_path, monkeypatch):
                            check=False, plan=False, gateway=False, install_id=False, set_channel=None)
     return SimpleNamespace(origin=origin, clone=clone, base=base, wanted=wanted, newer=newer,
                            args=args, resumed=resumed, requests=requests, plans=plans)
+
+
+def _publish_stable(monkeypatch, t):
+    """stable = the latest published GitHub release; its resolver pins t.wanted (v1.1.0)."""
+    from hermes_cli import source_releases
+
+    monkeypatch.setattr(source_releases, '_resolve_stable', lambda repository, *_: source_releases.SourceTarget(
+        'stable', 'stable', repository, commit=t.wanted, version='1.1.0'))
+
+
+def _install_git_fault(monkeypatch, fault):
+    """Fault both git entry points while retaining real custody for delegated calls."""
+    from hermes_cli import update_custody
+
+    real_run, real_git = subprocess.run, update_custody.run_git
+    seam = threading.local()
+
+    def guarded_run(command, *args, **kwargs):
+        if getattr(seam, 'custody', False):
+            return real_run(command, *args, **kwargs)
+        return fault(command, *args, call=real_run, **kwargs)
+
+    def guarded_git(git_cmd, git_args, **kwargs):
+        def call(_command, **options):
+            seam.custody = True
+            try:
+                return real_git(git_cmd, git_args, **options)
+            finally:
+                seam.custody = False
+
+        return fault([*git_cmd, *git_args], call=call, **kwargs)
+
+    monkeypatch.setattr(subprocess, 'run', guarded_run)
+    monkeypatch.setattr(update_custody, 'run_git', guarded_git)
 
 
 @pytest.mark.parametrize('case', ['main', 'explicit', 'missing', 'no-move', 'wrong-branch',
@@ -123,20 +165,31 @@ def test_branch_update_uses_real_refs_and_completion_request(update_tree, monkey
     run = subprocess.run
     pushes = []
 
-    def fault(command, *args, **kwargs):
+    def _upstream_sha():
+        # The fork sync merges the commit it resolved from refs/remotes/upstream/main (m2).
+        found = run(['git', 'rev-parse', '-q', '--verify', 'refs/remotes/upstream/main'], cwd=t.clone,
+                    capture_output=True, text=True, encoding='utf-8')
+        return found.stdout.strip() or '<no upstream>'
+
+    def fault(command, *args, call, **kwargs):
         assert Path(command[0]).name.lower() in {'git', 'git.exe'} or command[0] == sys.executable, command
         assert Path(kwargs['cwd']).resolve() in {t.clone, t.origin}, command
-        if 'merge' in command and '--ff-only' in command:
+        # The upstream sync's tree move (`pull upstream main` on older updaters, a local merge of
+        # the commit resolved from `refs/remotes/upstream/main` now, m2) vs the origin fast-forward.
+        upstream_move = ('pull' in command or 'merge' in command) and (
+            any(arg == 'upstream' or arg.startswith(('upstream/', 'refs/remotes/upstream/')) for arg in command)
+            or ('merge' in command and _upstream_sha() in command))
+        if 'merge' in command and '--ff-only' in command and not upstream_move:
             if case == 'no-move':
                 return subprocess.CompletedProcess(command, 0, stdout='', stderr='')
-            result = run(command, *args, **kwargs)
+            result = call(command, *args, **kwargs)
             if case in {'wrong-branch', 'fork-upstream-wrong-branch'}:
                 run(['git', 'checkout', '-qb', 'wrong'], cwd=t.clone, check=True, capture_output=True)
             if case == 'fork-upstream-reverted':
                 run(['git', 'reset', '--hard', t.base], cwd=t.clone, check=True, capture_output=True)
             return result
-        result = run(command, *args, **kwargs)
-        if 'pull' in command and case.startswith('fork-late'):
+        result = call(command, *args, **kwargs)
+        if upstream_move and case.startswith('fork-late'):
             if case.endswith('wrong-branch'):
                 run(['git', 'checkout', '-qb', 'wrong'], cwd=t.clone, check=True, capture_output=True)
             if case.endswith('reverted'):
@@ -145,7 +198,7 @@ def test_branch_update_uses_real_refs_and_completion_request(update_tree, monkey
             pushes.append(result.returncode)
         return result
 
-    monkeypatch.setattr(subprocess, 'run', fault)
+    _install_git_fault(monkeypatch, fault)
     fails = case in {'missing', 'check-missing', 'no-move', 'wrong-branch',
                      'fork-upstream-wrong-branch', 'fork-upstream-reverted',
                      'fork-late-wrong-branch', 'fork-late-reverted'}
@@ -154,6 +207,10 @@ def test_branch_update_uses_real_refs_and_completion_request(update_tree, monkey
             cli_main.cmd_update(t.args)
         assert error.value.code == 1
         assert t.requests == []
+        if case == 'no-move':
+            assert 'Code did not move — update was a no-op.' in capsys.readouterr().out
+        elif case == 'wrong-branch':
+            assert "checkout is on 'wrong' — not claiming success." in capsys.readouterr().out
         if case.startswith('fork-late'):
             assert git(t.clone, 'show', 'stash@{0}:.gitignore') == local_work.decode().strip()
             assert local.read_bytes() != local_work
@@ -194,20 +251,8 @@ def test_stable_git_uses_remote_identity_without_moving_local_tags(update_tree, 
     """A stable update is pinned to the channel's exact commit: no tag lookup on
     origin, the stale local ``v1.1.0`` never moves, and an explicit --branch
     bypasses the channel."""
-    from hermes_cli import source_releases
-    from hermes_cli.release_channels import ChannelResolution
-
     t = update_tree
-    # The stable channel is an R2 record whose published build pins t.wanted
-    # (the documented reader seam; see test_source_channel_integration).
-    record = {"schema": 1, "name": "stable", "repository": "NousResearch/hermes-agent",
-              "policy": "stable-release", "state": "active", "identity": {}, "nextSequence": 2,
-              "head": {"buildId": "build-fixture", "sequence": 1}}
-    manifest = {"schema": 1, "request": {"buildId": "build-fixture", "channel": "stable", "sequence": 1,
-                "repository": "NousResearch/hermes-agent", "commit": t.wanted, "sourceVersion": "1.1.0",
-                "version": "0.0.1", "identity": {}, "bundleEnv": {}}, "packages": []}
-    monkeypatch.setattr(source_releases, '_resolve_channel',
-                        lambda name, repository: ChannelResolution(record, record, manifest))
+    _publish_stable(monkeypatch, t)
     expected = t.wanted
     if server in {'at-release', 'ahead-release'}:
         git(t.clone, 'fetch', '--no-tags', 'origin', t.wanted)
@@ -220,10 +265,9 @@ def test_stable_git_uses_remote_identity_without_moving_local_tags(update_tree, 
         git(t.origin, 'branch', 'retained-branch', t.newer)
         t.args.branch = 'retained-branch'
         expected = t.newer
-    run = subprocess.run
     calls = []
 
-    def guarded_run(command, *args, **kwargs):
+    def guarded_run(command, *args, call, **kwargs):
         command = list(map(str, command))
         assert Path(command[0]).name.lower() in {'git', 'git.exe'}, command
         cwd = Path(kwargs.get('cwd', os.getcwd())).resolve()
@@ -232,9 +276,9 @@ def test_stable_git_uses_remote_identity_without_moving_local_tags(update_tree, 
         calls.append(command)
         if 'fetch' in command and t.wanted in command and server == 'fetch-refused':
             return subprocess.CompletedProcess(command, 128, stdout='', stderr='fixture: raw SHA wants disabled')
-        return run(command, *args, **kwargs)
+        return call(command, *args, **kwargs)
 
-    monkeypatch.setattr(subprocess, 'run', guarded_run)
+    _install_git_fault(monkeypatch, guarded_run)
     if server == 'fetch-refused':
         with pytest.raises(SystemExit) as error:
             cli_main.cmd_update(t.args)
@@ -268,23 +312,13 @@ def test_stable_git_uses_remote_identity_without_moving_local_tags(update_tree, 
 @pytest.mark.platforms('windows')
 @pytest.mark.parametrize('transport', ['gitless', 'no-git', 'git-error', 'dirty'])
 def test_stable_zip_consumes_the_same_commit_through_the_real_swap(update_tree, monkeypatch, tmp_path, transport):
-    from hermes_cli import source_releases
-    from hermes_cli.release_channels import ChannelResolution
-
     t = update_tree
     monkeypatch.setattr(cli_main, '_pause_windows_gateways_for_update',
                         lambda: {"resume_needed": True})
     archive = tmp_path / 'source.zip'
     git(t.origin, 'archive', '--format=zip', '--prefix=hermes-agent-source/', f'--output={archive}', t.wanted)
     archive_bytes = archive.read_bytes()
-    record = {"schema": 1, "name": "stable", "repository": "NousResearch/hermes-agent",
-              "policy": "stable-release", "state": "active", "identity": {}, "nextSequence": 2,
-              "head": {"buildId": "build-fixture", "sequence": 1}}
-    manifest = {"schema": 1, "request": {"buildId": "build-fixture", "channel": "stable", "sequence": 1,
-                "repository": "NousResearch/hermes-agent", "commit": t.wanted, "sourceVersion": "1.1.0",
-                "version": "0.0.1", "identity": {}, "bundleEnv": {}}, "packages": []}
-    monkeypatch.setattr(source_releases, '_resolve_channel',
-                        lambda name, repository: ChannelResolution(record, record, manifest))
+    _publish_stable(monkeypatch, t)
     routes = {
         f'/NousResearch/hermes-agent/archive/{t.wanted}.zip': archive_bytes,
     }
@@ -321,7 +355,11 @@ def test_stable_zip_consumes_the_same_commit_through_the_real_swap(update_tree, 
             local += '?' + parsed.query
         return real_open(local, *args, **kwargs)
 
-    def guarded_run(command, *args, **kwargs):
+    from hermes_cli import update_custody
+
+    real_custody_run, seam = update_custody.run, threading.local()
+
+    def guard(command, args, kwargs, call):
         nonlocal fetched, failed
         command = list(map(str, command))
         assert Path(command[0]).name.lower() in {'git', 'git.exe'}, command
@@ -334,10 +372,27 @@ def test_stable_zip_consumes_the_same_commit_through_the_real_swap(update_tree, 
         if fetched and not failed and '--abbrev-ref' in command and kwargs.get('check'):
             failed = True
             raise subprocess.CalledProcessError(128, command, '', 'fixture: Git file I/O failed')
-        result = real_run(command, *args, **kwargs)
+        result = call(command, *args, **kwargs)
         if 'fetch' in command:
             fetched = True
         return result
+
+    def guarded_run(command, *args, **kwargs):
+        if getattr(seam, 'custody', False):  # already guarded at the custody seam below
+            return real_run(command, *args, **kwargs)
+        return guard(command, args, kwargs, real_run)
+
+    def custody_call(command, *args, **kwargs):
+        seam.custody = True
+        try:
+            return real_custody_run(command, *args, **kwargs)
+        finally:
+            seam.custody = False
+
+    def guarded_custody_run(command, *args, **kwargs):
+        # The updater's git goes through update_custody.run: on Windows inside an update that is a
+        # suspended Popen bound to the update's job, not subprocess.run, so faults go in here too.
+        return guard(command, args, kwargs, custody_call)
 
     if transport in {'gitless', 'no-git'}:
         (t.clone / '.git').rename(tmp_path / 'git-state')
@@ -346,6 +401,7 @@ def test_stable_zip_consumes_the_same_commit_through_the_real_swap(update_tree, 
     before = (t.clone / 'content.txt').read_bytes()
     monkeypatch.setattr(urllib.request, 'urlopen', local_open)
     monkeypatch.setattr(subprocess, 'run', guarded_run)
+    monkeypatch.setattr(update_custody, 'run', guarded_custody_run)
     try:
         if transport == 'dirty':
             with pytest.raises(SystemExit) as error:
@@ -401,9 +457,13 @@ def test_update_syntax_failure_restores_pre_update_head(update_tree, monkeypatch
     unexpected_head = git(remote, 'rev-parse', 'HEAD')
     if sync_phase == 'late-other-branch':
         def switch_after_sync(*args, **kwargs):
-            result = _sync_with_upstream_if_needed(*args, **kwargs)
-            git(t.clone, 'checkout', '-qb', 'unexpected')
-            return result
+            try:  # the broken upstream target is now refused (raised) before its move (review G1)
+                return _sync_with_upstream_if_needed(*args, **kwargs)
+            finally:
+                git(t.clone, 'checkout', '-qb', 'unexpected')
+                switched.append(git(t.clone, 'rev-parse', 'HEAD'))
+
+        switched = []
 
         monkeypatch.setattr(cli_main, '_sync_with_upstream_if_needed', switch_after_sync)
     local = t.clone / '.gitignore'
@@ -420,15 +480,26 @@ def test_update_syntax_failure_restores_pre_update_head(update_tree, monkeypatch
     assert not t.requests
     output = capsys.readouterr().out
     if sync_phase == 'late-other-branch':
-        assert git(t.clone, 'rev-parse', 'unexpected') == unexpected_head
+        # The broken upstream commit never landed; the unexpected branch keeps the HEAD it was cut at.
+        assert git(t.clone, 'rev-parse', 'unexpected') == switched[0] != unexpected_head
         assert git(t.clone, 'branch', '--show-current') == 'unexpected'
-        assert (t.clone / 'hermes_cli/config.py').read_bytes() == bad.read_bytes()
+        assert not (t.clone / 'hermes_cli/config.py').exists()
         assert "checkout is on 'unexpected'" in output
         assert 'Rolling back' not in output
     else:
-        assert 'Pulled code has a syntax error' in output
+        # Origin's own target is refused before HEAD moves (the commit point's preflight); an
+        # upstream sync's target is refused before ITS move, and the update rolls back (review G1).
+        assert ('The update target has a syntax error' if sync_phase == 'origin'
+                else 'has a syntax error in a critical file; it was not merged') in output
         assert git(t.clone, 'rev-parse', 'HEAD') == t.base
         assert not (t.clone / 'hermes_cli' / 'config.py').exists()
+    if sync_phase == 'origin' and dirty:
+        # Refused before the autostash too: the local work never left the tree, index included.
+        assert not git(t.clone, 'stash', 'list')
+        assert local.read_bytes() == unstaged
+        assert git(t.clone, 'show', ':.gitignore') == staged.decode().strip()
+        assert (t.clone / 'notes.txt').read_bytes() == b'untracked local work\n'
+        return
     assert not git(t.clone, 'status', '--porcelain')
     assert bool(git(t.clone, 'stash', 'list')) is dirty
     if dirty:

@@ -9,7 +9,8 @@ import { relativeTime } from '@/lib/time'
 import { type TodoItem, todoTree } from '@/lib/todos'
 import { cn } from '@/lib/utils'
 import { $briefsBySession } from '@/store/session-brief'
-import { $focusedRuntimeId, $focusedStoredSessionId } from '@/store/session-states'
+import { $focusedStoredSessionId } from '@/store/session-focus'
+import { $focusedRuntimeId } from '@/store/session-states'
 import { $todosBySession } from '@/store/todos'
 
 import { SidebarPanelLabel } from '../shell/sidebar-label'
@@ -221,14 +222,7 @@ function TaskIcon({ status }: { status: SessionBriefTask['status'] }) {
         </>
       ) : status === 'in_progress' ? (
         <>
-          <circle
-            cx="8"
-            cy="8"
-            fill="none"
-            r="6.7"
-            stroke="currentColor"
-            strokeWidth="1.3"
-          />
+          <circle cx="8" cy="8" fill="none" r="6.7" stroke="currentColor" strokeWidth="1.3" />
           <path
             d="M4.3 8h7.4M8.6 4.9 11.7 8l-3.1 3.1"
             fill="none"

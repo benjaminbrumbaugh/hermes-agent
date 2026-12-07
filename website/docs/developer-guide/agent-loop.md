@@ -91,6 +91,23 @@ All messages use OpenAI-compatible format internally:
 
 Reasoning content (from models that support extended thinking) is stored in `assistant_msg["reasoning"]` and optionally displayed via the `reasoning_callback`.
 
+### Provider-refusal awareness
+
+When a turn returns `failure_reason: content_policy_blocked`, the shared turn
+boundary stages a fixed execution-status notice for the next turn on that same
+agent. It uses the existing one-shot user-context note channel, not the cached
+system prompt. The notice identifies the non-retryable refusal, warns that earlier
+actions may already have run and must be verified before repeating them, and
+directs the agent not to retry the refused request or route around safety checks.
+Provider error text and the refused request are not copied into this notice.
+
+This makes a subsequent permitted turn aware of the failure rather than leaving
+it visible only in a client's error card. It does not make another model call,
+trigger an automatic continuation, change provider/fallback configuration, or
+explain the provider's private classification. The pending notice is in-memory
+agent state: it is not a durable failure ledger and does not survive rebuilding
+the agent before the next turn.
+
 ### Message Alternation Rules
 
 The agent loop enforces strict message role alternation:
@@ -182,7 +199,7 @@ These tools modify agent state directly and return synthetic tool results withou
 The agent tracks iterations via `IterationBudget`:
 
 - Default: 500 iterations (configurable via `agent.max_turns`)
-- Each agent gets its own budget. Subagents get independent budgets capped at `delegation.max_iterations` (default 50) — total iterations across parent + subagents can exceed the parent's cap
+- Each agent gets its own budget. Subagents get independent budgets capped at `delegation.max_iterations` (default 250) — total iterations across parent + subagents can exceed the parent's cap
 - At 100%, the agent stops and returns a summary of work done
 
 ### Fallback Model
@@ -195,7 +212,7 @@ When the primary model fails (429 rate limit, 5xx server error, 401/403 auth err
 4. On 401/403, attempt credential refresh before failing over
 5. A Codex Responses turn that stalls on reasoning-only output (three consecutive continuations with no visible text or tool call) also fails over to the next fallback with reason `incomplete_response`; if the stall consumed the iteration budget, the fallback gets exactly one bounded grace call
 
-The fallback system also covers auxiliary tasks independently — vision, compression, and web extraction each have their own fallback chain configurable via the `auxiliary.*` config section.
+The fallback system also covers auxiliary tasks independently — vision, compression, and title generation each have their own fallback chain configurable via the `auxiliary.*` config section.
 
 ## Compression and Persistence
 
@@ -215,7 +232,7 @@ The fallback system also covers auxiliary tasks independently — vision, compre
 ### Session Persistence
 
 After each turn:
-- Messages are saved to the session store (SQLite via `hermes_state.py`)
+- Messages are saved to the session store (SQLite through the storage interface in `persistence/`)
 - Memory changes are flushed to `MEMORY.md` / `USER.md`
 - The session can be resumed later via `/resume` or `hermes chat --resume`
 

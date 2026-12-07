@@ -73,7 +73,7 @@ def test_no_fallback_turn_refresh_clears_populated_chain_without_config_reads(mo
 @pytest.mark.parametrize("policy", ["no_fallback", "ignore_user_config"])
 def test_auth_recovery_cannot_use_a_stale_fallback_chain(monkeypatch, policy):
     from hermes_cli.auth import AuthError
-    import hermes_cli.runtime_provider as runtime_provider
+    from hermes_cli import runtime_provider
     shell = cli.HermesCLI(model="fixture-primary", provider="custom", compact=True,
                           no_fallback=policy == "no_fallback")
     if policy == "ignore_user_config":
@@ -93,31 +93,32 @@ def test_auth_recovery_cannot_use_a_stale_fallback_chain(monkeypatch, policy):
 
 
 @pytest.mark.parametrize("policy", ["no_fallback", "ignore_user_config"])
-def test_real_agent_startup_and_reinit_cannot_inherit_stale_fallback(monkeypatch, policy):
+def test_gateway_startup_and_reinit_preserve_primary_fallback_isolation(monkeypatch, policy):
+    from hermes_cli.cli_init_mixin import _gateway_launch
+    from hermes_cli.gateway_session_store import _creation_policy
+
     shell = cli.HermesCLI(model="fixture-primary", provider="custom", compact=True,
                           ignore_rules=True, no_fallback=policy == "no_fallback")
     if policy == "ignore_user_config":
         monkeypatch.setenv("HERMES_IGNORE_USER_CONFIG", "1")
-    monkeypatch.setattr(cli, "_prepare_deferred_agent_startup", lambda: None)
-    monkeypatch.setattr(shell, "_install_tool_callbacks", lambda: None)
-    monkeypatch.setattr(shell, "_ensure_tirith_security", lambda: None)
-    monkeypatch.setattr(shell, "_ensure_runtime_credentials", lambda: True)
-    import hermes_cli.mcp_startup as mcp
-    monkeypatch.setattr(mcp, "ensure_mcp_discovery_before_agent_build", lambda **kw: None)
-    runtime = {"provider": "custom", "requested_provider": "custom", "api_key": "fixture-key",
-               "base_url": "http://127.0.0.1:1/v1", "api_mode": "chat_completions"}
-    with (
-        patch("model_tools.get_tool_definitions", return_value=[]),
-        patch("model_tools.check_toolset_requirements", return_value={}),
-        patch("agent.process_bootstrap.OpenAI"),
-    ):
-        for _ in range(2):
-            shell.agent = None
-            shell._fallback_model = CHAIN
-            assert shell._init_agent(runtime_override=runtime) is True
-            assert isinstance(shell.agent, AIAgent)
-            assert shell.agent._fallback_chain == []
-            assert shell.agent._try_activate_fallback() is False
+    # The gateway now owns AIAgent construction. A stale display-side chain cannot
+    # defeat the frozen policy sent on either startup or /new.
+    for _ in range(2):
+        shell.agent = None
+        shell._fallback_model = CHAIN
+        launch = _gateway_launch(shell)
+        assert launch["no_fallback"] is True
+        assert _creation_policy(launch)["no_fallback"] is True
+
+
+def test_primary_fallback_launch_policy_does_not_leak_to_another_cli():
+    from hermes_cli.cli_init_mixin import _gateway_launch
+    from hermes_cli.gateway_session_store import _creation_policy
+
+    isolated = cli.HermesCLI(model="fixture-primary", provider="custom", compact=True, no_fallback=True)
+    ordinary = cli.HermesCLI(model="fixture-primary", provider="custom", compact=True)
+    assert _creation_policy(_gateway_launch(isolated))["no_fallback"] is True
+    assert "no_fallback" not in _creation_policy(_gateway_launch(ordinary))
 
 
 @pytest.mark.parametrize("argv", [

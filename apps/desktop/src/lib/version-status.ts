@@ -53,6 +53,8 @@ export interface VersionStatusInput {
   latestTag?: null | string
   /** Remote mode: the client is one of two versions on screen, so it says so. */
   remote: boolean
+  /** Tooltip sentence for a move back to an older release; replaces the update line. */
+  rollback?: string
   /** The apply reached the restart stage — labels `restart`, not `update`. */
   restarting: boolean
   /** Client only: short commit sha of the running build. */
@@ -72,6 +74,76 @@ export interface VersionStatusResult {
   unknown: boolean
 }
 
+interface PendingLinesInput {
+  available: boolean
+  behind: number
+  branch?: string
+  copy: VersionStatusCopy
+  latestTag: null | string
+  rollback?: string
+  stable: boolean
+}
+
+/** The tooltip lines naming what is waiting: a rollback, a newer release, or commits behind. */
+function pendingLines({ available, behind, branch, copy, latestTag, rollback, stable }: PendingLinesInput): string[] {
+  if (rollback) {
+    return available ? [rollback] : []
+  }
+
+  const lines: string[] = []
+
+  if (available && stable && latestTag) {
+    lines.push(copy.releaseAvailable(latestTag))
+  }
+
+  if (!stable && behind > 0) {
+    lines.push(copy.commitsBehind(behind, branch || '...'))
+  }
+
+  if (available && (stable ? !latestTag : behind <= 0)) {
+    lines.push(copy.update)
+  }
+
+  return lines
+}
+
+function versionLabelBase(
+  client: boolean,
+  named: string,
+  remote: boolean,
+  version: null | string,
+  copy: VersionStatusCopy
+): string {
+  if (!client) {
+    return copy.backendLabel(named)
+  }
+
+  return remote ? copy.clientLabel(named) : (version && `v${version}`) || named
+}
+
+function versionHint(
+  busy: boolean,
+  rebuild: boolean,
+  stable: boolean,
+  behind: number,
+  available: boolean,
+  copy: VersionStatusCopy
+): string {
+  if (busy) {
+    return ''
+  }
+
+  if (rebuild) {
+    return ` (${copy.rebuild})`
+  }
+
+  if (!stable && behind > 0) {
+    return ` (+${behind})`
+  }
+
+  return available ? ` (${copy.update})` : ''
+}
+
 export function resolveVersionStatus({
   applyMessage,
   applying,
@@ -83,6 +155,7 @@ export function resolveVersionStatus({
   latestTag = null,
   remote,
   restarting,
+  rollback,
   sha = null,
   target,
   updateAvailable,
@@ -105,31 +178,15 @@ export function resolveVersionStatus({
   // A client with no version still identifies itself by sha; a backend can't.
   const named = version ?? (client ? sha : null) ?? copy.unknown
 
-  const base = !client
-    ? copy.backendLabel(named)
-    : remote
-      ? copy.clientLabel(named)
-      : (version && `v${version}`) || named
-
-  // Main channel: commits behind is the precise diff. Stable channel: a
-  // count of commits is the wrong vocabulary — a release is one step. A local
-  // rebuild is also not "behind the branch": name the rebuild instead.
-  const hint = busy
-    ? ''
-    : rebuild
-      ? ` (${copy.rebuild})`
-      : !stable && behind > 0
-        ? ` (+${behind})`
-        : available
-          ? ` (${copy.update})`
-          : ''
+  const base = versionLabelBase(client, named, remote, version, copy)
+  const hint = versionHint(busy, rebuild, stable, behind, available, copy)
 
   const tooltip = [
     busy && (applyMessage || copy.updateInProgress),
     !busy && rebuild && (behind > 0 ? copy.rebuildBehind(behind) : copy.rebuild),
-    !busy && !rebuild && available && stable && latestTag && copy.releaseAvailable(latestTag),
-    !busy && !rebuild && !stable && behind > 0 && copy.commitsBehind(behind, (client ? branch : 'main') || '...'),
-    !busy && !rebuild && available && (stable ? !latestTag : behind <= 0) && copy.update,
+    ...(busy || rebuild
+      ? []
+      : pendingLines({ available, behind, branch: client ? branch : 'main', copy, latestTag, rollback, stable })),
     version && (client ? copy.desktopVersion(version) : copy.backendVersion(version)),
     client && sha && copy.commit(sha),
     // The branch line is main-channel vocabulary; a stable checkout sits on
