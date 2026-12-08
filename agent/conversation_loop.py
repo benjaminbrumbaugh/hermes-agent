@@ -41,7 +41,10 @@ from agent.turn_retry_state import TurnRetryState
 from agent.turn_api_call import handle_api_interrupt, nous_rate_limit_guard, perform_api_call
 from agent.turn_api_error import handle_api_error
 from agent.turn_api_request import build_api_request
-from agent.turn_failure_copy import FAILED_TURN_DISPLAY_KIND, failed_turn_notice, site_copy
+from agent.turn_failure_copy import (
+    FAILED_TURN_DISPLAY_KIND, failed_turn_notice, site_copy,
+    stage_provider_refusal_notice,
+)
 from agent.turn_final_response import finish_text_response
 from agent.turn_finalizer import finalize_turn
 from agent.turn_iteration_prep import (
@@ -1732,6 +1735,7 @@ def run_conversation(
         )
     result = export_current_turn_boundary(agent, result, user_message)
     _close_durable_failed_turn(agent, result)
+    stage_provider_refusal_notice(agent, result)
     return result
 
 
