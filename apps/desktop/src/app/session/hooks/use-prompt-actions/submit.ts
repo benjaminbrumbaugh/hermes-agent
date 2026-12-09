@@ -205,7 +205,9 @@ export function useSubmitPrompt(deps: SubmitPromptDeps) {
 
         return (
           [contextRefs, terminalContextBlocks, visibleText].filter(Boolean).join('\n\n') ||
-          (present.some(a => a.kind === 'image') ? 'What do you see in this image?' : '')
+          (present.some(a => a.kind === 'image')
+            ? 'Use the attached image(s) in the context of our conversation. Focus on what matters to the current discussion rather than describing the image(s) by default. If the connection is unclear, ask what I want you to focus on.'
+            : '')
         )
       }
 

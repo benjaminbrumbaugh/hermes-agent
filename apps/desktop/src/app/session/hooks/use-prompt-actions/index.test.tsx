@@ -3198,6 +3198,33 @@ describe('usePromptActions file attachment sync', () => {
     expect(uploaded.path).toBe('/root/tmp/photo.jpg')
   })
 
+  it.each(['', 'Does this confirm the update?'])('uses conversation context only for an uncaptioned image (%j)', async caption => {
+    $connection.set({ mode: 'local' } as never)
+    $currentCwd.set('/root')
+    $composerAttachments.set([
+      {
+        attachedSessionId: RUNTIME_SESSION_ID,
+        id: 'image:photo.jpg',
+        kind: 'image',
+        label: 'photo.jpg',
+        path: '/root/tmp/photo.jpg'
+      }
+    ])
+
+    const requestGateway = vi.fn(async () => ({}) as never)
+    let handle: HarnessHandle | null = null
+    await actRender(
+      <Harness onReady={h => (handle = h)} refreshSessions={async () => undefined} requestGateway={requestGateway} />
+    )
+
+    expect(await handle!.submitText(caption)).toBe(true)
+    expect(requestGateway).toHaveBeenCalledWith(
+      'prompt.submit',
+      expect.objectContaining({ text: caption || expect.stringMatching(/context of (this|our) conversation/) }),
+      expect.anything()
+    )
+  })
+
   it('merges image staging into the current occurrence without dropping its thumbnail', async () => {
     $connection.set({ mode: 'local' } as never)
     $currentCwd.set('/root')
